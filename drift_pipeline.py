@@ -67,6 +67,9 @@ load_dotenv()
 # On demande la variable nommée 'FINNHUB_API_KEY'
 FINNHUB_API_KEY = os.getenv('FINNHUB_API_KEY')
 
+# Racine du projet = dossier du script (indépendant du cwd de lancement)
+_PROJECT_ROOT = Path(__file__).resolve().parent
+
 
 
 # ======================================================================
@@ -113,9 +116,11 @@ class Config:
     lstm_hidden: int = 32             # était 64 → réseau plus léger
     lstm_seq_len: int = 10            # était 20 → séquences plus courtes
 
-    output_dir: Path = field(default_factory=lambda: Path('./output'))
-    cache_dir: Path = field(default_factory=lambda: Path('./cache'))
-    figures_dir: Path = field(default_factory=lambda: Path('./figures'))
+    # Ancrés au fichier, pas au cwd — un lancement depuis un autre dossier
+    # écrivait output/, cache/ et figures/ dans le mauvais repo.
+    output_dir: Path = field(default_factory=lambda: _PROJECT_ROOT / 'output')
+    cache_dir: Path = field(default_factory=lambda: _PROJECT_ROOT / 'cache')
+    figures_dir: Path = field(default_factory=lambda: _PROJECT_ROOT / 'figures')
 
     device: str = 'mps' if torch.backends.mps.is_available() else 'cpu'
 

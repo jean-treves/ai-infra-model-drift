@@ -27,6 +27,9 @@ import shap
 from scipy.stats import ks_2samp
 from sklearn.inspection import permutation_importance
 
+# Racine du projet = dossier du script (indépendant du cwd de lancement)
+_PROJECT_ROOT = Path(__file__).resolve().parent
+
 
 # ======================================================================
 # CONFIG (doit matcher drift_pipeline.py)
@@ -52,9 +55,11 @@ class Config:
         'NVDA', 'MU', 'WDC', 'LRCX', 'ASML',
         'AMAT', 'VRT', 'EQIX', 'CIEN', 'TSM',
     ])
-    output_dir:  Path = field(default_factory=lambda: Path('./output'))
-    cache_dir:   Path = field(default_factory=lambda: Path('./cache'))
-    figures_dir: Path = field(default_factory=lambda: Path('./figures'))
+    # Ancrés au fichier, pas au cwd — un lancement depuis un autre dossier
+    # écrivait output/, cache/ et figures/ dans le mauvais repo.
+    output_dir:  Path = field(default_factory=lambda: _PROJECT_ROOT / 'output')
+    cache_dir:   Path = field(default_factory=lambda: _PROJECT_ROOT / 'cache')
+    figures_dir: Path = field(default_factory=lambda: _PROJECT_ROOT / 'figures')
 
 
 CFG = Config()
