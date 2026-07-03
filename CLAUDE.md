@@ -45,15 +45,14 @@ ruff check .
 
 Créer `.env` à la racine (jamais commité) :
 ```
-FINNHUB_API_KEY=<votre_clé>
-RISK_FREE_RATE=0.04
+EDGAR_USER_AGENT=Prenom Nom email@example.com
 ```
 
 Chargé en tête de pipeline :
 ```python
 from dotenv import load_dotenv
 load_dotenv()
-api_key = os.getenv("FINNHUB_API_KEY")
+user_agent = os.getenv("EDGAR_USER_AGENT")  # SEC exige un User-Agent identifiant
 ```
 
 ## Conventions de code
@@ -98,7 +97,7 @@ logger.info("message")  # jamais print()
 import os
 from dotenv import load_dotenv
 load_dotenv()
-api_key = os.getenv("FINNHUB_API_KEY")  # jamais "sk-..."
+user_agent = os.getenv("EDGAR_USER_AGENT")  # jamais de clé/email en dur
 ```
 
 ### Validation des données — avant toute analyse

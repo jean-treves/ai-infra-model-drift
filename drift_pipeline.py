@@ -64,9 +64,6 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 from dotenv import load_dotenv
 load_dotenv()
 
-# On demande la variable nommée 'FINNHUB_API_KEY'
-FINNHUB_API_KEY = os.getenv('FINNHUB_API_KEY')
-
 # Racine du projet = dossier du script (indépendant du cwd de lancement)
 _PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -144,7 +141,7 @@ logging.basicConfig(
     ]
 )
 log = logging.getLogger(__name__)
-log.info("FINNHUB_API_KEY chargée : %s", "OK" if FINNHUB_API_KEY else "MANQUANTE")
+log.info("EDGAR_USER_AGENT chargé : %s", "OK" if os.getenv("EDGAR_USER_AGENT") else "MANQUANT (fallback générique)")
 
 
 # ======================================================================
