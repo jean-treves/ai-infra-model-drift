@@ -17,7 +17,11 @@ A master's thesis on FinBERT + SARIMAX forecasting observed a sentiment→return
 
 ## Key results
 
-**Feature drift (PSI vs. R1 baseline).** `fed_funds` is the most drifted input by far — PSI 18.3 in R2 and 12.4 in R4 (PSI > 0.25 already means "significant"). `vix` follows at 3.2–4.5 across regimes.
+**Feature drift vs. R1 baseline.** `fed_funds` separates **completely** from its baseline distribution — KS = 1.000 for R1→R4, with no overlap at all: the effective rate moved from [0.07, 2.42] in 2014–2019 to [3.64, 5.33] in 2024–2026. Its PSI, computed at the series' native **monthly** frequency, is 10.6 (R2), 8.1 (R3) and 15.2 (R4).
+
+These PSI values are **not** used to rank features against each other. Where two distributions have disjoint supports, PSI is unbounded and grows with sample size (see [LIMITATIONS.md](LIMITATIONS.md)), so it is not comparable across features measured at different frequencies. Under a single identical treatment, `soxx` (13.9), `botz` (13.1) and `treasury_10y` (11.0) all score above `fed_funds` (10.2) in R4; `vix` scores 3.4. KS, being bounded, is the primary read for `fed_funds`.
+
+*Methodology note.* `fed_funds` is a monthly FRED series (FEDFUNDS) forward-filled onto a daily panel. Binning it daily counts each monthly observation ~21 times and weights bins by calendar length rather than by information, so its PSI is computed on one observation per month. See [LIMITATIONS.md](LIMITATIONS.md).
 
 **SHAP regime trajectory.** Mean |SHAP| of the SOXX semiconductor index across the 10 tickers grows monotonically: **0.07 (R1) → 3.30 (R2) → 5.90 (R3) → 10.12 (R4)** — by the AI boom, sector beta dominates every model's predictions. Top-3 features shift from {botz, soxx, baa_spread} in R1 to {soxx, yield_curve, botz} in R4.
 
@@ -51,7 +55,10 @@ Outputs land in `output/` (gitignored); curated copies are committed under `resu
 
 ## Limitations
 
-See [LIMITATIONS.md](LIMITATIONS.md). In particular: **the `sentiment_score` and `surprise_eps` results are artifacts of data sparsity (quarterly events 0-filled to daily), not findings** — the near-zero R4 PSI for sentiment and the all-zero SHAP for EPS surprise reflect the fill scheme, not market behaviour.
+See [LIMITATIONS.md](LIMITATIONS.md). In particular:
+
+- **A look-ahead contamination affects the R1 baseline** (LIMITATIONS §1): an ungrouped forward-fill stamped a 2026 macro value onto 2014-01 → 2016-09, i.e. 41% of R1, across *every* macro column. The `fed_funds` PSI has been recomputed; the SHAP trajectory and the per-regime RMSE table below have not. **Treat R1-conditional results as provisional.**
+- **The `sentiment_score` and `surprise_eps` results are artifacts of data sparsity** (quarterly events 0-filled to daily), not findings — the near-zero R4 PSI for sentiment and the all-zero SHAP for EPS surprise reflect the fill scheme, not market behaviour.
 
 ## Future work
 
