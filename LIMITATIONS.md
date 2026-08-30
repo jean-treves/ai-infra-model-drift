@@ -2,7 +2,7 @@
 
 Known limitations of the drift-detection pipeline, in decreasing order of impact on interpretation.
 
-## 1. Correction (2026-08-12) — `fed_funds` PSI binning and R1 baseline contamination
+## 1. Correction (2026-08-12 → 2026-08-15) — R1 look-ahead contamination and `fed_funds` PSI binning, **both fixed**
 
 An earlier version of `README.md` reported `fed_funds` PSI as **18.3 (R2)** and **12.4 (R4)**, and described it as "the most drifted input by far". Two defects inflated those figures.
 
@@ -10,15 +10,25 @@ An earlier version of `README.md` reported `fed_funds` PSI as **18.3 (R2)** and 
 
 **2. Look-ahead contamination of the R1 baseline.** `BOTZ` was launched 2016-09-13; the `dropna()` in `fetch_macro_variables` therefore truncated `macro.parquet` to that date, and the ungrouped `ffill()` in `build_master_dataset` back-filled 2014-01 → 2016-09 with the *previous ticker's last row*. A **2026** value (3.64) was thus present in the 2014 baseline for 5,432 rows (41% of R1, 8 tickers).
 
-**This affects every macro column, not only `fed_funds`.** Any result that reads a macro feature before 2016-09-13 — including the SHAP regime trajectory and the per-regime RMSE table in `README.md` — is built in part on that block. The other features have not yet been re-examined; treat R1-conditional results as provisional.
+**This affected every macro column, not only `fed_funds`** — over 45% of the R1 rows of the 8 tickers concerned, all 8 macro features were pinned to a single constant far outside their real range (`soxx` at 461.44 against a real R1 range of [31.93, 79.87]).
 
-**Corrected values:** R2 10.58, R3 8.09, R4 15.17. The R4 figure *rose*: the leaked value (3.64) shared the top bin with the entire R4 sample and masked the true separation, which is complete (KS 1.000).
+**Both defects are now fixed** (2026-08-15). `Config.late_inception_series` declares the series that begin after `start_date`; they are excluded from the completeness tests in `fetch_macro_variables` and `build_master_dataset` instead of truncating the panel, and the macro `ffill` is now grouped by ticker. `BOTZ` is left **NaN** before its inception rather than 0-filled — 0 would have written a value 14–40 points below its real range onto every pre-2016 row, rebuilding the same era-indicator artifact with a different constant. R1 is restored to 2014-01-02 → 2019-12-31 with real values; the 6,111 rows where `botz` is undefined are used for drift detection but excluded from model fitting. Every result in `README.md` has been regenerated from the corrected panel.
 
-**Withdrawn claim.** "`fed_funds` is the most drifted input by far" is withdrawn. `drift_pipeline.main()` scored only three features (`sentiment_score`, `fed_funds`, `vix`), one of which is itself a 0-fill artifact, so no ranking over the feature set was ever computed. Under one identical treatment, `soxx`, `botz` and `treasury_10y` all drift more than `fed_funds` in R4.
+**Corrected `fed_funds` PSI:** R2 10.58, R3 8.09, R4 15.17 (monthly binning, FRED direct). The R4 figure *rose*: the leaked value (3.64) shared the top bin with the entire R4 sample and masked the true separation, which is complete (KS 1.000).
+
+**The contamination also silently swapped the SHAP metric.** With 45% of R1 rows holding one identical constant across all 8 macro features, the SHAP explainer degenerated (`index 0 is out of bounds for axis 0 with size 0`) for exactly the 8 contaminated tickers in R1 and fell back to permutation importance — a different metric in different units. All 80 permutation rows in the previously published `shap_importance.csv` sit in R1, on exactly those 8 tickers; `AMAT` and `VRT`, the two the leak never reached, are absent. The published R1 SHAP anchor was therefore a mean over two incompatible metrics, which is what produced the artificially small 0.07 value.
+
+**Withdrawn claim #2.** "Mean |SHAP| of SOXX grows **monotonically** 0.07 → 3.30 → 5.90 → 10.12" is withdrawn. Measured with one consistent implementation on the corrected panel, the trajectory is **4.63 → 22.52 → 6.53 → 18.25**: it peaks under COVID/ZIRP, falls in R3, and recovers only partially in R4. Verified like-for-like — running the *same* code over both panels leaves R2, R3 and R4 bit-identical and moves only R1, confirming the contamination was confined to R1.
+
+**Withdrawn claim #1.** "`fed_funds` is the most drifted input by far" is withdrawn. `drift_pipeline.main()` scored only three features (`sentiment_score`, `fed_funds`, `vix`), one of which is itself a 0-fill artifact, so no ranking over the feature set was ever computed. Under one identical treatment on the corrected panel, the R4 leaders are indistinguishable — `soxx` 18.17, `botz` 18.13, `treasury_10y` 18.09, `fed_funds` 17.93 — and three of them have disjoint supports, which is exactly the regime where PSI stops discriminating (see §3 below).
 
 **3. PSI is unsuitable for this series regardless of binning.** R1 and R4 fed funds have disjoint supports, and `compute_psi` floors empty bins at `1e-6`, so the value scales with log(sample size) instead of with the size of the move. `fed_funds` drift should be read from the KS statistic (1.000, complete separation) and from the levels themselves. Ranking features by PSI is only valid among features whose supports overlap the baseline.
 
-Full working: `results/fed_funds_psi_fix_2026-08.md`, reproducible with `python fed_funds_psi_fix.py`.
+**4. Page-Hinkley was never actually run.** The README advertised "4 methods" but `page_hinkley_drift()` was defined and never called; only PSI, KS and rolling RMSE produced results. It now runs on model residuals, standardised by each (model, ticker)'s baseline-regime sigma so the detection threshold means the same thing for a $30 and a $1,800 stock, with each alarm attributed to the regime containing its date.
+
+**5. Walk-forward reproducibility.** The walk-forward grid was indexed by row *position*, so adding or removing rows at the head of one ticker's history shifted every downstream window — which is why RMSE tables from before 2026-08-15 cannot be compared with each other. The grid is now anchored on dates drawn from the panel-wide trading calendar (verified: removing 1, 37 or 300 head rows leaves all later windows identical, content checksum included), and every RNG is seeded. The LSTM's warm start remains path-dependent between windows by design — a methodological choice, not a defect — but is now deterministic. Optuna's budget was also raised from a hardcoded 10 trials to 100, after a convergence study found no plateau before 50.
+
+Full working: `results/fed_funds_psi_fix_2026-08.md` and `results/r1_contamination_fix_2026-08.md`, reproducible with `python fed_funds_psi_fix.py` and `python r1_fix_compare.py`.
 
 ## 2. Sentiment sparsity → PSI/SHAP artifacts
 
@@ -48,4 +58,4 @@ The walk-forward step is 63 trading days (one quarter), widened from the origina
 ## Additional caveats
 
 - RMSE is reported in **price units pooled across tickers**, so high-priced names dominate the level; compare across regimes within a model, not across models' absolute skill on individual names.
-- LSTM RMSE (77.9 → 350.4 across regimes) is uncompetitive here — likely under-tuned for this data size rather than evidence against deep models in general.
+- LSTM RMSE (64.8 → 294.7 across regimes) is uncompetitive here — likely under-tuned for this data size rather than evidence against deep models in general. Note the LSTM is the only model whose hyperparameters are *not* searched: SARIMAX has a fixed order and XGBoost gets 100 Optuna trials per window, so the comparison flatters the tuned models.

@@ -17,6 +17,7 @@ Hardware: Apple M1 Pro (MPS backend for PyTorch)
 # ======================================================================
 # noinspection PyPep8Naming
 import os
+import random
 import sys
 import time
 import logging
@@ -106,9 +107,26 @@ class Config:
         'botz': 'BOTZ',
     })
 
+    # Series whose history begins after start_date. BOTZ was launched 2016-09-13.
+    # They are kept as features, but must never gate the completeness of the macro
+    # panel: a dropna() spanning them deletes every row before the youngest series
+    # exists — which truncated this panel by 2.5 years and, combined with an
+    # ungrouped ffill, injected look-ahead values into R1. See LIMITATIONS.md §1.
+    late_inception_series: List[str] = field(default_factory=lambda: ['botz'])
+
     walk_forward_window: int = 252
     walk_forward_step: int = 63       # était 21 → 3× moins d'itérations walk-forward
     optuna_trials: int = 50
+
+    # Optuna budget used by the walk-forward. Raised from 10 to 100 after a
+    # convergence study on 8 representative windows: the median best-value gain from
+    # 10 to 100 trials was 8.0% RMSE, and 2.7% remained between 50 and 100, with the
+    # first trial within 1% of the 100-trial best arriving at #64 on median (#91 worst
+    # case). No plateau before 50, so 50 was not defensible either.
+    walk_forward_optuna_trials: int = 100
+
+    # Single seed for every stochastic component, so a re-run is bit-identical.
+    seed: int = 42
     lstm_epochs: int = 15             # était 30 → premier fit plus rapide
     lstm_hidden: int = 32             # était 64 → réseau plus léger
     lstm_seq_len: int = 10            # était 20 → séquences plus courtes
@@ -147,6 +165,28 @@ log.info("EDGAR_USER_AGENT chargé : %s", "OK" if os.getenv("EDGAR_USER_AGENT") 
 # ======================================================================
 # 4. UTILITY: ROBUST TIMEZONE STRIPPING
 # ======================================================================
+def set_seeds(seed: Optional[int] = None) -> None:
+    """
+    Seed every RNG the pipeline draws from, so a re-run is bit-identical.
+
+    Called at the start of each (ticker, model) walk-forward so that a run is
+    reproducible regardless of the order in which tickers are processed. Covers the
+    LSTM's weight initialisation and its shuffled DataLoader; Optuna's sampler is
+    seeded separately at study creation, and XGBoost carries random_state=42.
+
+    Parameters
+    ----------
+    seed : int, optional
+        Seed value, by default CFG.seed.
+    """
+    seed = CFG.seed if seed is None else seed
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.backends.mps.is_available():
+        torch.mps.manual_seed(seed)
+
+
 def strip_tz(idx: pd.Index) -> pd.Index:
     """
     Remove timezone info from a DatetimeIndex.
@@ -330,10 +370,19 @@ def fetch_macro_variables(start: str, end: str) -> pd.DataFrame:
         return pd.DataFrame()
 
     macro = pd.concat(macro_dfs, axis=1).ffill()
+
+    # Completeness is required only of the series that exist over the whole period.
+    # Late-inception series (CFG.late_inception_series) stay NaN before they launch
+    # instead of deleting the row for every other column.
+    required = [c for c in macro.columns if c not in CFG.late_inception_series]
     n_before = len(macro)
-    macro = macro.dropna()
-    log.info('  dropna macro : %d lignes supprimées (%d → %d)',
-             n_before - len(macro), n_before, len(macro))
+    macro = macro.dropna(subset=required)
+    log.info('  dropna macro : %d lignes supprimées (%d → %d) — subset=%s',
+             n_before - len(macro), n_before, len(macro), required)
+    for col in CFG.late_inception_series:
+        if col in macro.columns:
+            n_na = int(macro[col].isna().sum())
+            log.info('  %s : %d lignes NaN avant inception (conservées)', col, n_na)
     macro.index.name = 'date'
     macro = macro.reset_index()
     macro['date'] = pd.to_datetime(macro['date'])
@@ -741,11 +790,23 @@ def build_master_dataset(tickers: List[str]) -> pd.DataFrame:
     df = df.sort_values(['ticker', 'date']).reset_index(drop=True)
 
     macro_cols = [c for c in (list(CFG.fred_series.keys()) + list(CFG.market_series.keys())) if c in df.columns]
-    df[macro_cols] = df[macro_cols].ffill()
+
+    # Grouped by ticker — same pattern as surprise_eps above. An ungrouped ffill on a
+    # panel sorted by (ticker, date) carries the previous ticker's *last* row across
+    # the block boundary, stamping 2026 macro values onto 2014 dates. See LIMITATIONS.md §1.
+    df[macro_cols] = df.groupby('ticker')[macro_cols].ffill()
+
+    # Late-inception series are excluded from the completeness test, otherwise BOTZ
+    # alone would delete 2014-01 → 2016-09 again — the very rows just recovered.
+    required_cols = [c for c in macro_cols if c not in CFG.late_inception_series]
     n_before = len(df)
-    df = df.dropna(subset=macro_cols)
-    log.info('  dropna macro_cols : %d lignes supprimées (%d → %d)',
-             n_before - len(df), n_before, len(df))
+    df = df.dropna(subset=required_cols)
+    log.info('  dropna macro_cols : %d lignes supprimées (%d → %d) — subset=%s',
+             n_before - len(df), n_before, len(df), required_cols)
+    for col in CFG.late_inception_series:
+        if col in df.columns:
+            n_na = int(df[col].isna().sum())
+            log.info('  %s : %d lignes NaN avant inception (conservées)', col, n_na)
 
     df.to_parquet(cache_path)
     log.info(f'  master dataset: {len(df):,} rows × {df.shape[1]} cols')
@@ -920,7 +981,12 @@ class XGBoostModel:
             Fitted instance (for chaining).
         """
         n_trials = n_trials or CFG.optuna_trials
-        study = optuna.create_study(direction='minimize')
+        # Seeded sampler: without it the TPE search is a fresh random draw on every
+        # run, which is what made the previous RMSE table irreproducible.
+        study = optuna.create_study(
+            direction='minimize',
+            sampler=optuna.samplers.TPESampler(seed=CFG.seed),
+        )
         study.optimize(lambda t: self._objective(t, X, y), n_trials=n_trials, show_progress_bar=False)
         self.best_params = study.best_params
         self.model = xgb.XGBRegressor(**self.best_params, random_state=42, verbosity=0, tree_method='hist')
@@ -1155,6 +1221,9 @@ def walk_forward_validate(df: pd.DataFrame, ticker: str, model_class,
         Columns: date, ticker, actual, predicted, model.
         Empty DataFrame if insufficient data.
     """
+    # Same RNG state for every (ticker, model), independent of processing order.
+    set_seeds()
+
     sub = df[df['ticker'] == ticker].sort_values('date').reset_index(drop=True)
     sub = sub.dropna(subset=features + [target])
     n = len(sub)
@@ -1163,15 +1232,36 @@ def walk_forward_validate(df: pd.DataFrame, ticker: str, model_class,
 
     records = []
 
-    # LSTM warm-start : une seule instance réutilisée, fine-tuning incrémental
+    # LSTM warm-start : une seule instance réutilisée, fine-tuning incrémental.
+    # Deliberate: each window fine-tunes the previous state rather than retraining
+    # from scratch, so the LSTM's result at a given date depends on the path taken to
+    # reach it. That is a methodological choice, not a defect — but it means the LSTM
+    # column is only reproducible with the seeds fixed, which they now are.
     lstm_instance = None
 
-    # Calculer le nombre total de steps pour le logging
-    total_steps = len(range(CFG.walk_forward_window, n - CFG.walk_forward_step, CFG.walk_forward_step))
+    # Window grid anchored on DATES, not row positions. The anchors come from the
+    # panel-wide trading calendar, so adding or removing rows at the head of one
+    # ticker's history cannot shift the windows of any date that follows — the defect
+    # that made the previous before/after RMSE comparison meaningless.
+    calendar = np.sort(pd.to_datetime(pd.Series(df['date'].unique())).values)
+    anchor_positions = range(CFG.walk_forward_window,
+                             len(calendar) - CFG.walk_forward_step,
+                             CFG.walk_forward_step)
+    total_steps = len(anchor_positions)
 
-    for idx, i in enumerate(range(CFG.walk_forward_window, n - CFG.walk_forward_step, CFG.walk_forward_step)):
-        train = sub.iloc[i - CFG.walk_forward_window:i]
-        test = sub.iloc[i:i + CFG.walk_forward_step]
+    for idx, pos in enumerate(anchor_positions):
+        train_start = calendar[pos - CFG.walk_forward_window]
+        anchor = calendar[pos]
+        test_end = calendar[pos + CFG.walk_forward_step]
+
+        train = sub[(sub['date'] >= train_start) & (sub['date'] < anchor)]
+        test = sub[(sub['date'] >= anchor) & (sub['date'] < test_end)]
+
+        # A ticker without a complete window at this anchor (short history, or rows
+        # dropped because a feature did not exist yet) is skipped rather than trained
+        # on a partial window.
+        if len(train) < CFG.walk_forward_window or test.empty:
+            continue
 
         # Progress logging toutes les 5 itérations
         if idx % 5 == 0:
@@ -1182,7 +1272,8 @@ def walk_forward_validate(df: pd.DataFrame, ticker: str, model_class,
                 m = model_class().fit(train[target], train[features])
 
             elif model_class is XGBoostModel:
-                m = model_class().fit(train[features], train[target], n_trials=10)
+                m = model_class().fit(train[features], train[target],
+                                      n_trials=CFG.walk_forward_optuna_trials)
 
             elif model_class is LSTMModel:
                 if lstm_instance is None:
@@ -1208,7 +1299,8 @@ def walk_forward_validate(df: pd.DataFrame, ticker: str, model_class,
                     'model': model_class.__name__,
                 })
         except Exception as e:
-            log.warning(f'  walk-forward fail {ticker} idx={i} {model_class.__name__}: {e}')
+            log.warning(f'  walk-forward fail {ticker} anchor={pd.Timestamp(anchor).date()} '
+                        f'{model_class.__name__}: {e}')
 
     return pd.DataFrame(records)
 
@@ -1290,6 +1382,77 @@ def page_hinkley_drift(series: np.ndarray, threshold: float = 50.0,
         if ph.drift_detected:
             drift_points.append(i)
     return drift_points
+
+
+def page_hinkley_by_regime(predictions: pd.DataFrame,
+                           baseline_regime: str = 'R1_baseline') -> pd.DataFrame:
+    """
+    Run the Page-Hinkley sequential test on model residuals, attributed by regime.
+
+    Complements PSI/KS: those compare two feature distributions pairwise, this
+    detects a *sustained shift in the mean prediction error* as the stream advances.
+    It is run on the full chronological residual series per (model, ticker) — a
+    sequential detector must see the stream from the start — and each alarm is then
+    attributed to the regime containing its date.
+
+    Residuals are standardised by the baseline-regime standard deviation of the same
+    (model, ticker) series, so that the detector's threshold means the same thing for
+    a $30 and a $1,800 stock. The detector itself is used at its own defaults.
+
+    Parameters
+    ----------
+    predictions : pd.DataFrame
+        Columns: date, ticker, actual, predicted, model.
+    baseline_regime : str, optional
+        Regime whose residual sigma sets the scale, by default 'R1_baseline'.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns: method, model, regime, ph_n_alarms, ph_n_tickers_alarmed,
+        ph_first_alarm_date, n_actual.
+    """
+    if predictions.empty:
+        return pd.DataFrame()
+
+    df = predictions.copy()
+    df['date'] = pd.to_datetime(df['date'])
+    df['regime'] = df['date'].apply(assign_regime)
+    df['residual'] = df['actual'] - df['predicted']
+
+    alarms = []
+    for (model, ticker), grp in df.groupby(['model', 'ticker']):
+        grp = grp.sort_values('date')
+        base = grp.loc[grp['regime'] == baseline_regime, 'residual']
+        sigma = float(base.std()) if len(base) > 1 else float(grp['residual'].std())
+        if not np.isfinite(sigma) or sigma == 0:
+            log.warning('  Page-Hinkley skipped for %s %s: degenerate baseline sigma',
+                        model, ticker)
+            continue
+        standardised = (grp['residual'] / sigma).values
+        for idx in page_hinkley_drift(standardised):
+            alarms.append({'model': model, 'ticker': ticker,
+                           'date': grp['date'].iloc[idx],
+                           'regime': grp['regime'].iloc[idx]})
+
+    alarm_df = pd.DataFrame(alarms)
+    rows = []
+    for model in sorted(df['model'].unique()):
+        for regime in CFG.regimes:
+            n_obs = int(((df['model'] == model) & (df['regime'] == regime)).sum())
+            if alarm_df.empty:
+                sub = alarm_df
+            else:
+                sub = alarm_df[(alarm_df['model'] == model) & (alarm_df['regime'] == regime)]
+            rows.append({
+                'method': 'page_hinkley', 'model': model, 'regime': regime,
+                'ph_n_alarms': len(sub),
+                'ph_n_tickers_alarmed': int(sub['ticker'].nunique()) if len(sub) else 0,
+                'ph_first_alarm_date': (sub['date'].min().date().isoformat()
+                                        if len(sub) else ''),
+                'n_actual': n_obs,
+            })
+    return pd.DataFrame(rows)
 
 
 def rolling_rmse(predictions: pd.DataFrame, window: int = 90) -> pd.DataFrame:
@@ -1562,7 +1725,18 @@ def main() -> None:
         + ['surprise_eps', 'sentiment_score']
     )
     feature_cols = [c for c in feature_cols if c in master.columns]
-    master[feature_cols] = master[feature_cols].fillna(0)
+    # 0-fill applies to the quarterly event features (surprise_eps, sentiment_score),
+    # where 0 means "no event that day" — see LIMITATIONS.md. It must NOT apply to a
+    # late-inception price series: BOTZ never traded at 0, and filling it would put a
+    # value ~14-40 points below its real range on every pre-2016 row, recreating the
+    # era-indicator artifact this fix removes. Left NaN, those rows are dropped by the
+    # models' own dropna(subset=features), so nothing is fabricated.
+    fill_zero_cols = [c for c in feature_cols if c not in CFG.late_inception_series]
+    master[fill_zero_cols] = master[fill_zero_cols].fillna(0)
+    for col in CFG.late_inception_series:
+        if col in master.columns:
+            log.info('  %s : %d lignes NaN non comblées (exclues du fit, pas fabriquées)',
+                     col, int(master[col].isna().sum()))
     log.info(f'  Features: {feature_cols}')
 
     # --- Step 4: walk-forward predictions ---
@@ -1585,7 +1759,18 @@ def main() -> None:
     drift_results = []
     for feat in ['sentiment_score', 'fed_funds', 'vix']:
         if feat in master.columns:
-            drift_results.append(drift_panel_by_regime(master, feat))
+            d = drift_panel_by_regime(master, feat)
+            d.insert(0, 'method', 'psi_ks')
+            drift_results.append(d)
+
+    # Page-Hinkley — the 4th detector claimed in the README. It was defined but never
+    # called before this run, so no Page-Hinkley result had ever been produced.
+    ph_df = page_hinkley_by_regime(predictions)
+    if not ph_df.empty:
+        drift_results.append(ph_df)
+        log.info('\nPage-Hinkley (residuals, standardised by baseline sigma):\n%s',
+                 ph_df.to_string(index=False))
+
     drift_df = pd.concat(drift_results, ignore_index=True) if drift_results else pd.DataFrame()
     if not drift_df.empty:
         drift_df.to_csv(CFG.output_dir / 'drift_metrics.csv', index=False)
