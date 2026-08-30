@@ -130,3 +130,9 @@ annual_return = daily_return * TRADING_DAYS
 RF = float(os.getenv("RISK_FREE_RATE", "0.04"))
 sharpe = (annual_return - RF) / annual_vol
 ```
+
+## Note projet (vault Obsidian)
+
+Source de vérité de l'état du projet — import ciblé, ce repo uniquement.
+
+@~/Obsidian/JT-Vault/projets/ai-infra-model-drift.état.md

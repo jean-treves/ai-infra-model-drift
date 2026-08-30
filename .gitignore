@@ -16,6 +16,11 @@ output/
 *.pkl
 *.h5
 
+# Archives de runs supersédés (_prefix_backup_*, _postfix_run1_backup_*…).
+# Elles contiennent une copie de figures/, qui est trackée — sans cette règle
+# un `git add -A` versionnerait des figures de runs périmés.
+_*_backup_*/
+
 # Environnement Python
 .venv/
 __pycache__/
@@ -26,13 +31,6 @@ __pycache__/
 # IDE
 .idea/
 *.DS_Store
-
-# Sous-projets indépendants (repos git séparés)
-columbia-qmss-coursework/
-final-fight-clone/
-finbert-sarimax-energy-forecasting/
-wine/
-wine_bot/
 
 # Notebook vide
 notebook.ipynb
