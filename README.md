@@ -1,41 +1,48 @@
 # ai-infra-model-drift
 
-**Systematic model-drift detection on 10 AI-infrastructure & semiconductor equities across 4 macro regimes (2014–2026).**
+**When does a forecasting model stop being trustworthy?** A walk-forward, multi-model, multi-detector drift monitor over 10 AI-infrastructure and semiconductor equities, 2014–2026, across four macro regimes.
 
-## Motivation
+![Universe, forecast error and drift alarms across four regimes](figures/fig0_hero.png)
 
-A master's thesis on FinBERT + SARIMAX forecasting observed a sentiment→return coefficient **sign-flip post-COVID** — but had no framework to measure *when* and *how much* the relationship had drifted. This pipeline builds that instrument: a walk-forward, multi-model, multi-detector drift monitor over the AI-infrastructure stack.
+---
 
-## Methodology
+## Three findings
 
-- **Universe** — 10 tickers: NVDA, MU, WDC, LRCX, ASML, AMAT, VRT, EQIX, CIEN, TSM
-- **Regimes** (hand-set, see Limitations): R1 baseline (2014–2019) · R2 COVID/ZIRP (2020–2021) · R3 rate hikes (2022–2023) · R4 AI boom (2024–2026)
-- **Models** — SARIMAX (statsmodels) · XGBoost tuned with Optuna · LSTM (PyTorch, MPS→CPU fallback), all under **walk-forward validation** (252-day window, 63-day step)
-- **Features** — FRED macro (fed funds, 10Y, yield curve, BAA spread), market (VIX, DXY, SOXX, BOTZ), FinBERT sentiment on SEC EDGAR 8-K press releases, EPS surprise
-- **Drift detection (4 methods)** — PSI · Kolmogorov–Smirnov · Page-Hinkley (river) · rolling RMSE (90d)
-- **Explainability** — SHAP feature importance per ticker × regime
+**1 · Every model degrades ~4× from the calm baseline to the AI boom.** SARIMAX stays the most robust (RMSE 9.9 → 40.3) and beats a fully-tuned XGBoost everywhere except the rate-hike regime. A 100-trial-per-window hyperparameter search does not rescue the tree model, and the LSTM is never competitive.
 
-## Key results
+**2 · Sector beta dominates every regime, but it does not simply grow.** Mean |SHAP| of the SOXX index peaks under **COVID/ZIRP (22.5)**, collapses during the rate hikes (6.5), and only partly recovers in the AI boom (18.2). The tidy story — beta rising monotonically into an AI-driven market — is not what the data says.
 
-**Feature drift vs. R1 baseline.** `fed_funds` separates **completely** from its baseline distribution — KS = 1.000 for R1→R4, with no overlap at all: the effective rate moved from [0.07, 2.42] in 2014–2019 to [3.64, 5.33] in 2024–2026. Its PSI, computed at the series' native **monthly** frequency, is 10.6 (R2), 8.1 (R3) and 15.2 (R4).
+**3 · The most-drifted macro inputs are not rankable by PSI.** In R4 the top four (`soxx` 18.2, `botz` 18.1, `treasury_10y` 18.1, `fed_funds` 17.9) are statistically indistinguishable, and three of them have **disjoint supports** — the regime where PSI is driven by its own empty-bin floor rather than by the size of the move. The bounded KS statistic is the honest read.
 
-These PSI values are **not** used to rank features against each other. Where two distributions have disjoint supports, PSI is unbounded and grows with sample size (see [LIMITATIONS.md](LIMITATIONS.md)), so it is not comparable across features measured at different frequencies. Under a single identical treatment on the corrected panel, the four most-drifted inputs in R4 are statistically indistinguishable — `soxx` 18.2, `botz` 18.1, `treasury_10y` 18.1, `fed_funds` 17.9 — and three of them (`soxx`, `treasury_10y`, `fed_funds`) have **disjoint supports**, which is precisely the regime where the PSI value is driven by the empty-bin floor rather than by the size of the move. `vix`, whose support does overlap the baseline, scores 2.4. KS, being bounded, is the primary read.
+![Feature drift](figures/fig7_drift_panel.png)
 
-*Methodology note.* `fed_funds` is a monthly FRED series (FEDFUNDS) forward-filled onto a daily panel. Binning it daily counts each monthly observation ~21 times and weights bins by calendar length rather than by information, so its PSI is computed on one observation per month. See [LIMITATIONS.md](LIMITATIONS.md).
+## How this repo treats its own results
 
-**SHAP regime trajectory.** Mean |SHAP| of the SOXX semiconductor index across the 10 tickers is **4.63 (R1) → 22.52 (R2) → 6.53 (R3) → 18.25 (R4)**. Sector beta is the top feature in **every** regime, but it does **not** grow monotonically: it peaks under COVID/ZIRP, collapses during the rate-hike regime, and recovers only partially in the AI boom without regaining its R2 level. Top-3 features shift from {soxx, botz, treasury_10y} in R1 to {soxx, fed_funds, yield_curve} in R4.
+**Auditing the pipeline is part of the deliverable, not an afterthought.** Two headline claims from an earlier version of this README were tested against a corrected dataset and **withdrawn**: `fed_funds` as "the most drifted input by far", and a monotonic SHAP trajectory. Both were artifacts of a look-ahead contamination — an ungrouped forward-fill that stamped a 2026 macro value onto 2014–2016 dates, 41% of the baseline regime — which also made the SHAP explainer degenerate and silently swap in a different importance metric for 8 of 10 tickers.
 
-> An earlier version of this README reported a monotonic **0.07 → 3.30 → 5.90 → 10.12** trajectory and concluded that sector beta "dominates by the AI boom". That was an artifact: a look-ahead contamination in the R1 baseline (LIMITATIONS §1) also made the SHAP explainer degenerate and fall back **silently to permutation importance** — a different metric, in different units — for 8 of the 10 tickers in R1. The R1 anchor of that trajectory was therefore a mean over two incompatible metrics.
+The contamination is fixed, every result here is regenerated from the corrected panel, and the audit trail is kept rather than erased. A result that survives an attempt to break it is worth more than one that was never tested.
 
-**Per-regime drift alarms (Page-Hinkley on model residuals, standardised by baseline sigma).** Alarm counts rise across every regime for all three models — an independent detector agreeing with the rolling-RMSE degradation story:
+![Before and after the contamination fix](figures/fig6_correction.png)
 
-| Model | R1 | R2 | R3 | R4 |
-|---|---|---|---|---|
-| SARIMAX | 33 | 71 | 81 | **133** |
-| XGBoost | 31 | 66 | 75 | **134** |
-| LSTM | 21 | 31 | 43 | **99** |
+Verified like-for-like: running the *same* code over both panels leaves R2, R3 and R4 bit-identical and moves only R1 — which is how we know the leak was confined to the baseline. Full audit in **[LIMITATIONS.md](LIMITATIONS.md) §1**.
 
-**Per-regime RMSE (raw, from `predictions.parquet`)** — price units, pooled across tickers; comparable across regimes within a model. Produced with a **date-anchored** walk-forward grid, **all seeds fixed** (`CFG.seed = 42`) and **100 Optuna trials** per window; two identical passes reproduce it bit-for-bit:
+## Method
+
+| | |
+|---|---|
+| **Universe** | NVDA, MU, WDC, LRCX, ASML, AMAT, VRT, EQIX, CIEN, TSM |
+| **Regimes** (hand-set) | R1 baseline 2014–19 · R2 COVID/ZIRP 2020–21 · R3 rate hikes 2022–23 · R4 AI boom 2024–26 |
+| **Models** | SARIMAX · XGBoost (Optuna, 100 trials/window) · LSTM (PyTorch, MPS) |
+| **Validation** | Walk-forward, 252-day window, 63-day step, grid anchored on dates |
+| **Features** | FRED macro (fed funds, 10Y, yield curve, BAA spread) · market (VIX, DXY, SOXX, BOTZ) · FinBERT sentiment on SEC EDGAR 8-K · EPS surprise |
+| **Drift detection** | PSI · Kolmogorov–Smirnov · Page-Hinkley on residuals · rolling RMSE (90d) |
+| **Explainability** | SHAP, per ticker × regime |
+
+**Reproducible by construction.** `CFG.seed = 42` seeds Optuna's sampler, XGBoost, torch and the LSTM's warm start; the walk-forward grid is anchored on calendar dates rather than row positions, so it cannot shift when a ticker's history changes length. Two identical passes reproduce every prediction bit-for-bit (verified: max |Δ| = 0 across all three models).
+
+## Results
+
+Per-regime RMSE, price units, pooled across tickers — comparable across regimes within a model:
 
 | Model | R1 baseline | R2 COVID/ZIRP | R3 rate hikes | R4 AI boom |
 |---|---|---|---|---|
@@ -43,39 +50,33 @@ These PSI values are **not** used to rank features against each other. Where two
 | XGBoost | 13.7 | 26.8 | **21.7** | 55.1 |
 | LSTM | 64.8 | 170.6 | 172.1 | 294.7 |
 
-![Model × regime RMSE](figures/fig5_regime_performance.png)
-![SHAP drift across regimes](figures/fig4_shap_drift.png)
+Page-Hinkley alarms on standardised residuals, an independent sequential detector:
 
-Every model degrades ~4× from R1 to R4; SARIMAX stays the most robust overall, except in R3 (rate hikes) where XGBoost takes the lead (21.7 vs 25.1). Both vastly outperform the LSTM. Note: `figures/fig5_regime_performance.png` reports the 90-day **rolling** RMSE averaged per regime — a smoothed metric with lower absolute values, but the same model ordering in every regime.
+| Model | R1 | R2 | R3 | R4 |
+|---|---|---|---|---|
+| SARIMAX | 33 | 71 | 81 | **133** |
+| XGBoost | 31 | 66 | 75 | **134** |
+| LSTM | 21 | 31 | 43 | **99** |
 
-The R1 column covers 2017-10 onward: `BOTZ` did not exist before 2016-09-13, so rows where it is undefined are used for drift detection but excluded from model fitting rather than imputed (LIMITATIONS §1).
+`fed_funds` separates completely from its baseline (KS = 1.000): the effective rate moved from [0.07, 2.42] in 2014–19 to [3.64, 5.33] in 2024–26, with no overlap. Its PSI, computed at the series' native monthly frequency, is 10.6 / 8.1 / 15.2 across R2 / R3 / R4.
 
-## How to run
+📄 **[Full written report (PDF)](docs/drift-report.pdf)** — problem framing, literature, formulas, results, limitations.
+
+## Run it
 
 ```bash
 pip install -r requirements.txt
-
-# Optional .env at the repo root:
-#   EDGAR_USER_AGENT="your-name your@email.com"   # SEC requires an identifying User-Agent
-#   FINNHUB_API_KEY=...                            # optional, not required (earnings text comes from SEC EDGAR)
-
-python drift_pipeline.py   # full pipeline: fetch → models → drift → figures (~4h20)
-python run_shap_and_viz.py # light pass: visualisations only (requires populated cache/)
+python drift_pipeline.py    # full pipeline: fetch → models → drift → figures (~4h20)
+python make_figures.py      # presentation figures
 ```
 
-The full run takes ~4h20 because the walk-forward runs 100 Optuna trials per window (a convergence study on 8 representative windows showed no plateau before 50; the median gain from 10 to 100 trials was 8.0% RMSE). It is deterministic: `CFG.seed = 42` seeds Optuna's sampler, XGBoost, torch and the LSTM's warm start, and two identical passes reproduce every prediction bit-for-bit.
+The full run is long because the walk-forward runs 100 Optuna trials per window — a convergence study on 8 representative windows found no plateau before 50 (median gain 8.0% RMSE from 10 to 100 trials). Optional `.env`: `EDGAR_USER_AGENT="name email"` (SEC requires an identifying User-Agent).
 
-**The SHAP figures in this README come from `drift_pipeline.py`.** `run_shap_and_viz.py` carries a second, non-identical implementation (200-row explained sample instead of 500) whose numbers are *not* interchangeable with these — do not mix the two sources.
-
-Outputs land in `output/` (gitignored); curated copies are committed under `results/` and `figures/`.
+Outputs land in `output/` (gitignored); curated copies are committed under `results/` and `figures/`. **SHAP figures come from `drift_pipeline.py`** — `run_shap_and_viz.py` carries a second, non-identical implementation whose numbers are not interchangeable.
 
 ## Limitations
 
-See [LIMITATIONS.md](LIMITATIONS.md). In particular:
+See **[LIMITATIONS.md](LIMITATIONS.md)** — six documented, ordered by impact. The two that most constrain interpretation:
 
-- **A look-ahead contamination in the R1 baseline has been found and fixed** (LIMITATIONS §1): an ungrouped forward-fill had stamped a 2026 macro value onto 2014-01 → 2016-09, i.e. 41% of R1, across *every* macro column. All results above were regenerated from the corrected panel. The claim it invalidated — a monotonic SHAP trajectory — is withdrawn above.
-- **The `sentiment_score` and `surprise_eps` results are artifacts of data sparsity** (quarterly events 0-filled to daily), not findings — the near-zero R4 PSI for sentiment and the all-zero SHAP for EPS surprise reflect the fill scheme, not market behaviour.
-
-## Future work
-
-A Bayesian hierarchical changepoint extension — estimating regime break dates *with uncertainty* instead of hand-setting them — is in progress.
+- **Regime dates are hand-set**, not estimated. A Bayesian hierarchical changepoint extension, estimating break dates with posterior uncertainty, is the planned successor.
+- **`sentiment_score` and `surprise_eps` results are fill-scheme artifacts**, not findings: quarterly events 0-filled to a daily panel.

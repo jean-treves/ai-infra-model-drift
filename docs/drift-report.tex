@@ -1,0 +1,511 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+
+\definecolor{ink}{HTML}{1B4965}
+\definecolor{accent}{HTML}{B23A48}
+\definecolor{muted}{HTML}{6B7280}
+
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.6em}{}
+\captionsetup{font=small,labelfont={bf,color=ink},width=0.95\textwidth}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\color{muted}Model drift across macro regimes}
+\rhead{\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{ink} Detecting Model Drift Across Macro Regimes}\\[4pt]
+{\large A walk-forward study of 10 AI-infrastructure equities, 2014--2026}\\[10pt]
+{\color{muted}\small Jean Treves \quad$\cdot$\quad August 2026 \quad$\cdot$\quad
+\href{https://github.com/Raeus1901/ai-infra-model-drift}{github.com/Raeus1901/ai-infra-model-drift}}
+\end{center}
+
+\vspace{2pt}
+\noindent\rule{\textwidth}{0.4pt}
+\vspace{4pt}
+
+\begin{quote}
+\small\itshape
+Three forecasting models are trained walk-forward on ten semiconductor and
+AI-infrastructure equities over twelve years and four macro regimes, and monitored with
+four independent drift detectors. Forecast error grows roughly fourfold from the calm
+2014--2019 baseline to the 2024--2026 AI boom, and a sequential detector on residuals
+agrees. The explanatory structure, however, does not follow the tidy narrative: sector
+beta peaks under COVID/ZIRP rather than in the AI boom. Two claims from an earlier
+version of this work were withdrawn after a look-ahead contamination was found in the
+baseline regime; the audit is reported here alongside the results.
+\end{quote}
+
+\vspace{4pt}
+
+\section{Introduction}
+
+A forecasting model is fitted on a sample and deployed on a future its sample never
+contained. The practical question is not whether that future differs --- it always does
+--- but whether the difference is large enough, and structured enough, to make the model
+misleading rather than merely imprecise.
+
+This study takes ten equities at the centre of the AI-infrastructure build-out
+(NVDA, MU, WDC, LRCX, ASML, AMAT, VRT, EQIX, CIEN, TSM) over 2014--2026, a period that
+contains four macro environments distinct enough to be treated as separate regimes: a
+low-volatility baseline (2014--2019), the COVID shock and zero-rate response
+(2020--2021), the fastest tightening cycle in four decades (2022--2023), and the AI
+capital-expenditure boom (2024--2026). Across those regimes it asks three questions:
+how much does forecast accuracy degrade, which inputs move furthest from their baseline
+distribution, and does the models' internal explanatory structure change in a way that
+a purely accuracy-based monitor would miss.
+
+The motivation is concrete. A prior thesis on FinBERT sentiment combined with SARIMAX
+observed a sentiment-to-return coefficient that flipped sign after 2020, but had no
+instrument to say \emph{when} the relationship broke or \emph{how far} it had moved.
+This work builds that instrument.
+
+\section{Problem statement}
+
+Let $\mathcal{D}_t = \{(x_i, y_i)\}$ denote the data available up to time $t$, with
+$x \in \mathbb{R}^p$ a vector of macro, market and textual features and $y$ the next
+close. A model $f_\theta$ fitted on a window $[t-w, t)$ is evaluated on $[t, t+s)$.
+Drift is any change in the joint distribution $P(x, y)$ between fitting and evaluation.
+It is conventional --- and operationally useful --- to separate:
+
+\begin{itemize}
+\item \textbf{Covariate drift}, $P(x)$ changes while $P(y \mid x)$ does not. Detectable
+      \emph{without labels}, by comparing feature distributions.
+\item \textbf{Concept drift}, $P(y \mid x)$ changes. Detectable only once outcomes
+      arrive, through degradation in predictive performance.
+\end{itemize}
+
+The two motivate different instruments, and a monitor that uses only one is blind to
+half the problem. A model can keep a stable error while its inputs migrate to a region
+where it was never fitted --- a latent failure --- or its inputs can shift harmlessly
+while the underlying relationship silently inverts.
+
+This study therefore runs both families simultaneously and asks a third question that
+neither answers: whether the \emph{attribution} of the model's predictions changes
+across regimes, which is a statement about the mechanism rather than the accuracy.
+
+A secondary problem, which turned out to dominate the work, is methodological:
+\emph{how does one know a drift result is not an artifact of the pipeline that produced
+it?} Section~\ref{sec:audit} reports what happened when that question was taken seriously.
+
+\section{Literature and comparative review}
+
+\subsection{Drift detection families}
+
+Gama et al.\ \cite{gama2014} survey concept-drift adaptation and organise detectors
+into the families used here. Four representatives were selected to span the space
+rather than to duplicate each other.
+
+\textbf{Distributional distance.} The Population Stability Index, standard in credit
+risk since Siddiqi \cite{siddiqi2006}, bins a reference sample and compares bin
+proportions. It is unbounded, requires binning choices, and --- as
+Section~\ref{sec:psi-limits} shows empirically --- degenerates when the two supports do
+not overlap. The two-sample Kolmogorov--Smirnov statistic \cite{massey1951} measures the
+supremum distance between empirical CDFs; it is bounded in $[0,1]$, distribution-free
+and binning-free, which makes it the more reliable of the pair for ranking, though its
+$p$-value is uninformative at large $n$ where any difference becomes significant.
+
+\textbf{Sequential detection.} Page's CUSUM \cite{page1954} and the Page--Hinkley
+variant \cite{hinkley1971} monitor a stream for a sustained shift in mean. Unlike
+distributional tests, which compare two static samples, these detect \emph{when} a
+change begins, which is the operationally relevant quantity for a monitor. Modern
+alternatives such as ADWIN \cite{bifet2007} adapt window size automatically; Page--Hinkley
+was retained for interpretability of its single threshold.
+
+\textbf{Performance-based.} Rolling forecast error is the most direct concept-drift
+signal, at the cost of requiring realised outcomes and therefore lagging by the
+evaluation horizon.
+
+\textbf{Explanation-based.} Tracking SHAP attributions \cite{lundberg2017} across
+regimes detects changes in \emph{which} features drive predictions, even when aggregate
+error is stable. This is the least standardised of the four and, as documented in
+Section~\ref{sec:audit}, the most fragile to data defects.
+
+\subsection{Positioning}
+
+Relative to the applied drift literature, this study makes three choices worth stating.
+First, regimes are \emph{hand-set} from macro narrative rather than estimated, which
+is a deliberate simplification and the principal limitation (Section~\ref{sec:limits}). Second, model
+comparison spans a classical state-space model (SARIMAX, in the Box--Jenkins tradition
+\cite{box2015}), a gradient-boosted tree ensemble (XGBoost \cite{chen2016}, tuned with
+Optuna \cite{akiba2019}) and a recurrent network (LSTM \cite{hochreiter1997}), so that
+conclusions are not an artifact of one model class. Third, and least common in
+practice, the pipeline is audited against itself: López de Prado \cite{prado2018} argues
+that most published backtest results fail because the research process, not the model,
+is overfitted, and Section~\ref{sec:audit} is an application of that scepticism to this repository's
+own earlier output.
+
+Financial-text sentiment is scored with FinBERT \cite{araci2019}, though for reasons
+given in Section~\ref{sec:limits} the sentiment results here are reported as artifacts rather than
+findings.
+
+\section{Data}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Panel} & 29{,}846 rows, 10 tickers $\times$ 3{,}100 trading days, 2014-01-02 to 2026-04-30 \\
+\textbf{Prices} & Yahoo Finance, split- and dividend-adjusted (\code{auto\_adjust=True}) \\
+\textbf{Macro} & FRED: \code{FEDFUNDS} (monthly), \code{DGS10}, \code{T10Y2Y}, \code{BAA10Y} (daily) \\
+\textbf{Market} & \^{}VIX, DX-Y.NYB, SOXX, BOTZ \\
+\textbf{Text} & SEC EDGAR 8-K earnings releases, scored with FinBERT \\
+\textbf{Target} & Next close, in price units \\
+\bottomrule
+\end{tabular}
+\caption{Data sources. All series are real market data; no synthetic or toy series.}
+\end{table}
+
+Two data characteristics drive design decisions elsewhere in the study. First,
+\code{FEDFUNDS} is published \emph{monthly} while the panel is daily: forward-filling it
+makes a single observation appear roughly 21 times, which distorts any binned statistic
+computed on it. Second, BOTZ (a robotics ETF) was launched on 2016-09-13 and simply does
+not exist before that date. It is kept as a feature with an explicit missing value rather
+than imputed, because filling it with zero would place a value 14--40 points below its
+real range on every pre-2016 row --- fabricating a step function precisely where the
+analysis is most sensitive. The 6{,}111 affected rows are used for drift detection, where
+each feature is treated separately, but excluded from model fitting, which requires a
+complete feature vector.
+
+\section{Methodology}
+
+\subsection{Walk-forward validation}
+
+Let $\mathcal{C} = (c_1, \dots, c_T)$ be the panel-wide trading calendar. Window anchors
+are taken at fixed positions in $\mathcal{C}$, with $w = 252$ (one trading year) and
+$s = 63$ (one quarter):
+\[
+\mathcal{A} = \{c_k : k = w,\; w+s,\; w+2s,\; \dots\}.
+\]
+For an anchor $a \in \mathcal{A}$, the model trains on all rows with dates in
+$[c_{k-w}, a)$ and predicts on $[a, c_{k+s})$. Anchoring on \emph{dates} rather than row
+indices matters: with positional indexing, removing rows at the head of one ticker's
+history shifts every subsequent window, so two runs on slightly different data are not
+comparable. This produced 62{,}748 predictions spanning 2017-10-03 to 2026-04-13, with an
+identical grid for all ten tickers.
+
+\subsection{Models}
+
+SARIMAX with exogenous regressors, in state-space form, order $(0,2,1)$ fixed. XGBoost
+with hyperparameters searched by Optuna's TPE sampler over $n_{\text{estimators}}$,
+depth, learning rate, subsampling and both regularisation terms, minimising held-out
+RMSE on the last 20\% of each training window. An LSTM with 32 hidden units on
+sequences of 10 days, trained once per ticker then fine-tuned incrementally at each
+subsequent window --- a warm start, which makes the LSTM path-dependent by design.
+
+\subsection{Drift statistics}
+
+For a baseline sample $E$ (regime R1) and a comparison sample $A$, partitioned into $B$
+bins by the deciles of $E$:
+\begin{equation}
+\mathrm{PSI} = \sum_{b=1}^{B} \left( a_b - e_b \right) \ln \frac{a_b}{e_b},
+\qquad e_b = \frac{|E \cap b|}{|E|},\quad a_b = \frac{|A \cap b|}{|A|}.
+\end{equation}
+Conventional thresholds are $0.1$ (moderate) and $0.25$ (major). Empty bins are floored
+at a small constant $\varepsilon$, a detail that turns out to govern the statistic's
+behaviour --- see Section~\ref{sec:psi-limits}.
+
+The two-sample Kolmogorov--Smirnov statistic compares empirical CDFs:
+\begin{equation}
+D_{n,m} = \sup_x \left| F_{E}(x) - F_{A}(x) \right| \;\in\; [0,1].
+\end{equation}
+
+Page--Hinkley monitors a residual stream $\{r_t\}$ for an increase in mean. With
+$\bar r_t$ the running mean and $\delta$ a tolerance,
+\begin{equation}
+m_T = \sum_{t=1}^{T} \left( r_t - \bar r_t - \delta \right),
+\qquad
+M_T = \min_{t \le T} m_t,
+\qquad
+\text{alarm when } m_T - M_T > \lambda .
+\end{equation}
+Because $\lambda$ has the units of the stream, residuals are standardised per
+(model, ticker) by their baseline-regime standard deviation, so that one threshold means
+the same thing for a \$30 and a \$1{,}800 stock:
+$\tilde r_t = r_t / \hat\sigma_{\text{R1}}$.
+
+Accuracy is pooled RMSE in price units,
+$\mathrm{RMSE} = \sqrt{ \frac{1}{n}\sum (y_i - \hat y_i)^2 }$, comparable across regimes
+within a model but not across tickers of different price levels.
+
+\subsection{Attribution}
+
+Feature attribution uses Shapley values \cite{lundberg2017}: for a prediction $f(x)$,
+the contribution of feature $j$ is the average marginal contribution over all subsets
+$S$ of the remaining features,
+\begin{equation}
+\phi_j = \sum_{S \subseteq F \setminus \{j\}}
+\frac{|S|!\,(|F| - |S| - 1)!}{|F|!}
+\bigl[ f_{S \cup \{j\}}(x_{S \cup \{j\}}) - f_S(x_S) \bigr].
+\end{equation}
+Regime-level importance is $\overline{|\phi_j|}$ over a 500-row explained sample, for one
+XGBoost model fitted per (ticker, regime).
+
+\subsection{Reproducibility}
+
+A single seed governs Optuna's sampler, XGBoost, \code{torch} and the LSTM's warm-start
+initialisation. Two consecutive passes of the full walk-forward on a two-ticker,
+three-model subset produce bit-identical predictions:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Model} & \textbf{RMSE, pass 1} & \textbf{RMSE, pass 2} & \textbf{max $|\Delta|$} \\
+\midrule
+SARIMAX & 19.1433607610 & 19.1433607610 & $0$ \\
+XGBoost & 52.3234944302 & 52.3234944302 & $0$ \\
+LSTM    & 120.0657846892 & 120.0657846892 & $0$ \\
+\bottomrule
+\end{tabular}
+\caption{Determinism check, run before the final pipeline execution and used as a gate.}
+\end{table}
+
+The Optuna budget was set by measurement rather than convention. No study history was
+persisted by the original pipeline, so a convergence experiment was run on eight
+representative windows spanning all four regimes: the median improvement in best
+objective value from 10 to 100 trials was $8.0\%$, with $2.7\%$ still remaining between
+50 and 100, and the first trial within $1\%$ of the 100-trial optimum arriving at
+\#64 on median. No plateau exists before 50, so 100 trials per window was adopted.
+
+\section{Results}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig0_hero.png}
+\caption{The universe rebased over four regimes (top); pooled RMSE per model and regime
+on a log scale (middle); Page--Hinkley alarms on standardised residuals (bottom).}
+\end{figure}
+
+\subsection{Accuracy degrades about fourfold, and every model agrees}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{R1 baseline} & \textbf{R2 COVID/ZIRP} & \textbf{R3 rate hikes} & \textbf{R4 AI boom} \\
+\midrule
+SARIMAX & \textbf{9.9} & \textbf{23.5} & 25.1 & \textbf{40.3} \\
+XGBoost & 13.7 & 26.8 & \textbf{21.7} & 55.1 \\
+LSTM    & 64.8 & 170.6 & 172.1 & 294.7 \\
+\bottomrule
+\end{tabular}
+\caption{Pooled RMSE in price units. Comparable across regimes within a model.}
+\end{table}
+
+SARIMAX degrades $4.1\times$ from R1 to R4, XGBoost $4.0\times$, the LSTM $4.5\times$.
+That the classical state-space model beats a tree ensemble given 100 tuning trials per
+window in three of four regimes is the more interesting result: the additional
+flexibility buys nothing on this target, and in R4 it costs 37\% more error. XGBoost
+takes the lead only in R3, the rate-hike regime, where the target's relationship to
+macro inputs is most non-linear.
+
+Page--Hinkley, an entirely different instrument operating on residual streams rather
+than on error levels, rises monotonically across regimes for all three models
+(SARIMAX 33/71/81/133, XGBoost 31/66/75/134, LSTM 21/31/43/99). Exposure is comparable
+across regimes --- between 15{,}030 and 17{,}130 predictions each --- so the ordering is
+not an artifact of unequal sample sizes; normalised per thousand predictions the
+sequence is $2.1, 4.7, 5.4, 7.8$ for SARIMAX. Two methodologically unrelated detectors
+pointing the same way is stronger evidence than either alone.
+
+\subsection{Feature drift, and the limits of PSI}
+\label{sec:psi-limits}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig7_drift_panel.png}
+\caption{Left: the fed funds effective rate, with per-regime minima and maxima. R1 spans
+$[0.07, 2.42]$ and R4 spans $[3.64, 5.33]$ --- disjoint. Right: KS statistic per feature,
+R1 versus R4.}
+\end{figure}
+
+The fed funds rate separates completely from its baseline: $D = 1.000$, no overlap
+whatsoever. This is an unambiguous statement, and it is the bounded statistic that makes
+it. PSI, applied to the same pair, does not support the ranking it is usually asked to
+provide. Under one identical treatment the four most-drifted inputs in R4 score $18.17$,
+$18.13$, $18.09$ and $17.93$ --- a spread of $1.3\%$, well inside what binning noise can
+explain --- and three of them have disjoint supports.
+
+The mechanism is arithmetic. When a bin holds expected mass $e_b$ but no actual
+observations, the floor $\varepsilon$ makes its contribution
+$\approx e_b \ln(e_b\, n_A / \varepsilon)$, which grows with $\ln n_A$ and with the
+arbitrary choice of $\varepsilon$ --- not with the magnitude of the economic move.
+Thinning the \emph{same} pair of distributions changes PSI substantially
+($10.24 \to 9.34 \to 8.42 \to 7.88$ as the sample is decimated), which a
+distribution-shift measure should not do. PSI is informative where supports overlap and
+uninformative --- not merely noisy --- where they do not.
+
+A second, independent defect affects \code{fed\_funds} specifically: a monthly series
+forward-filled to daily contributes each observation about 21 times, weighting bins by
+calendar length rather than information. Computed at its native monthly frequency, its
+PSI is $10.6$ (R2), $8.1$ (R3), $15.2$ (R4), against the $18.3$ and $12.4$ this project
+originally published on the daily panel.
+
+\subsection{Attribution does not follow the narrative}
+
+Mean $|\mathrm{SHAP}|$ of the sector index is
+$4.63 \to 22.52 \to 6.53 \to 18.25$ across R1 to R4. Sector beta is the top feature in
+every regime --- but it peaks under COVID/ZIRP, collapses during the rate hikes, and
+recovers only partially in the AI boom. The composition of the top three also rotates:
+\{soxx, botz, treasury\_10y\} in R1 becomes \{soxx, fed\_funds, yield\_curve\} in R4, so
+that by the AI boom the rate complex has displaced the second sector proxy.
+
+This matters because accuracy alone would not have revealed it. R2 and R3 have similar
+RMSE for SARIMAX ($23.5$ vs $25.1$), yet the attribution structure behind those
+similar errors differs by a factor of three. A monitor watching only error would report
+two comparable regimes; the mechanism changed underneath.
+
+\section{The audit, and what it cost}
+\label{sec:audit}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig6_correction.png}
+\caption{Same code, both panels. Only R1 moves.}
+\end{figure}
+
+An earlier version of this work reported a \emph{monotonic} SHAP trajectory
+($0.07 \to 3.30 \to 5.90 \to 10.12$) and concluded that sector beta comes to dominate by
+the AI boom. Both the number and the conclusion were wrong, for a reason that had
+nothing to do with markets.
+
+BOTZ launched in September 2016. A \code{dropna()} spanning all macro columns therefore
+deleted every row before that date, and an ungrouped \code{ffill()} on a panel sorted by
+(ticker, date) then back-filled the gap with the \emph{previous ticker's last row} ---
+carrying a 2026 value onto 2014 dates for 5{,}432 rows, 41\% of the baseline regime,
+across 8 of the 10 tickers. Over 45\% of R1, all eight macro features held one constant
+far outside their real range: the sector index sat at $461.44$ against a true R1 range of
+$[31.93, 79.87]$.
+
+The consequence was worse than distorted numbers. That degenerate block made the SHAP
+explainer fail outright for exactly those eight tickers in R1, and the pipeline caught
+the exception and fell back to permutation importance --- a different quantity, in
+different units --- without surfacing it. All 80 fallback rows in the published
+attribution file sit in R1, on precisely the eight contaminated tickers; the two clean
+tickers are absent. The published R1 anchor was an average of two incompatible metrics,
+which is what made it small enough to complete a monotonic story.
+
+Two claims were withdrawn: \code{fed\_funds} as ``the most drifted input by far'', and
+the monotonic trajectory. The fix declares late-inception series explicitly, groups the
+fill by ticker, and leaves BOTZ missing rather than imputed. Running one implementation
+over both the contaminated and corrected panels leaves R2, R3 and R4 \emph{bit-identical}
+and moves only R1 --- which is how the contamination was confirmed to be confined to the
+baseline rather than assumed to be.
+
+The general lesson is not about this bug. It is that a silent fallback path, a global
+\code{dropna} and an ungrouped fill are individually unremarkable, and jointly produced a
+publishable-looking result that was false. The claim that survived an attempt to break it
+is the one worth reporting.
+
+\section{Limitations and next steps}
+\label{sec:limits}
+
+\textbf{Regime dates are imposed, not estimated.} The four windows come from macro
+narrative. Every regime-conditional result inherits that assumption, and a misplaced
+boundary smears drift across neighbouring regimes. The planned successor is a Bayesian
+hierarchical changepoint model estimating break dates with posterior uncertainty, which
+would replace four hand-drawn lines with a distribution over them.
+
+\textbf{Sentiment and EPS-surprise results are fill artifacts.} Quarterly events
+0-filled onto a daily panel produce a point mass at zero; the near-zero R4 PSI for
+sentiment reflects that fill scheme, not market behaviour. The frequency-aware argument
+made for \code{fed\_funds} applies to them and has not yet been carried through.
+
+\textbf{No formal test of forecast-accuracy differences.} RMSE differences between
+models are reported as point estimates. A Diebold--Mariano test \cite{diebold1995}, with
+the small-sample correction of Harvey et al.\ \cite{harvey1997}, would establish whether
+the SARIMAX advantage is statistically distinguishable from zero. This is the single
+most valuable addition and was not run.
+
+\textbf{Pooled RMSE favours high-priced names.} Errors are in price units and pooled
+across tickers, so NVDA and ASML dominate the level. Scale-free alternatives (MAPE, or
+errors on log returns) would change the model ranking's interpretation.
+
+\textbf{One sector, one asset class.} Two of the features are sector ETFs and are
+near-collinear with the targets. Nothing here generalises beyond semiconductor and
+AI-infrastructure equities without re-estimation.
+
+\textbf{The LSTM is not tuned.} SARIMAX has a fixed order and XGBoost receives 100
+Optuna trials per window; the LSTM receives neither. Its poor showing is evidence about
+this configuration, not about recurrent networks.
+
+\section{Conclusions}
+
+Forecast error on this universe grows roughly fourfold from the 2014--2019 baseline to
+the 2024--2026 AI boom, consistently across a state-space model, a tuned tree ensemble
+and a recurrent network, and a sequential detector on residuals rises monotonically over
+the same span. Degradation under regime change is not a modelling artifact here; it is
+the finding, and it is corroborated by instruments that share no assumptions.
+
+The explanatory structure tells a less convenient story than the accuracy numbers. Sector
+beta dominates throughout but peaks under COVID/ZIRP, not in the AI boom, and the rate
+complex displaces a sector proxy in the top three by R4. Regimes with similar error can
+have attribution structures differing threefold, which is an argument for monitoring
+mechanism as well as performance.
+
+On method, two conclusions carry beyond this dataset. PSI should not be used to rank
+features whose supports may separate: it is unbounded, sample-size dependent through its
+empty-bin floor, and in this study assigned four indistinguishable scores to features
+whose actual behaviour differs sharply. And a pipeline's silent fallback paths deserve
+the same scrutiny as its models --- here, an exception handler quietly substituting one
+importance metric for another was the proximate cause of a published result that did not
+hold.
+
+\begin{thebibliography}{99}
+\small
+\bibitem{akiba2019} Akiba, T., Sano, S., Yanase, T., Ohta, T., Koyama, M. (2019).
+Optuna: A Next-generation Hyperparameter Optimization Framework. \emph{KDD}.
+\bibitem{araci2019} Araci, D. (2019). FinBERT: Financial Sentiment Analysis with
+Pre-trained Language Models. \emph{arXiv:1908.10063}.
+\bibitem{bifet2007} Bifet, A., Gavalda, R. (2007). Learning from Time-Changing Data with
+Adaptive Windowing. \emph{SIAM International Conference on Data Mining}.
+\bibitem{box2015} Box, G.E.P., Jenkins, G.M., Reinsel, G.C., Ljung, G.M. (2015).
+\emph{Time Series Analysis: Forecasting and Control}, 5th ed. Wiley.
+\bibitem{chen2016} Chen, T., Guestrin, C. (2016). XGBoost: A Scalable Tree Boosting
+System. \emph{KDD}.
+\bibitem{diebold1995} Diebold, F.X., Mariano, R.S. (1995). Comparing Predictive
+Accuracy. \emph{Journal of Business \& Economic Statistics}, 13(3).
+\bibitem{gama2014} Gama, J., Zliobaite, I., Bifet, A., Pechenizkiy, M., Bouchachia, A.
+(2014). A Survey on Concept Drift Adaptation. \emph{ACM Computing Surveys}, 46(4).
+\bibitem{harvey1997} Harvey, D., Leybourne, S., Newbold, P. (1997). Testing the Equality
+of Prediction Mean Squared Errors. \emph{International Journal of Forecasting}, 13(2).
+\bibitem{hinkley1971} Hinkley, D.V. (1971). Inference about the Change-Point from
+Cumulative Sum Tests. \emph{Biometrika}, 58(3).
+\bibitem{hochreiter1997} Hochreiter, S., Schmidhuber, J. (1997). Long Short-Term Memory.
+\emph{Neural Computation}, 9(8).
+\bibitem{lundberg2017} Lundberg, S.M., Lee, S.-I. (2017). A Unified Approach to
+Interpreting Model Predictions. \emph{NeurIPS}.
+\bibitem{massey1951} Massey, F.J. (1951). The Kolmogorov-Smirnov Test for Goodness of
+Fit. \emph{Journal of the American Statistical Association}, 46(253).
+\bibitem{page1954} Page, E.S. (1954). Continuous Inspection Schemes.
+\emph{Biometrika}, 41(1/2).
+\bibitem{prado2018} López de Prado, M. (2018). \emph{Advances in Financial Machine
+Learning}. Wiley.
+\bibitem{siddiqi2006} Siddiqi, N. (2006). \emph{Credit Risk Scorecards: Developing and
+Implementing Intelligent Credit Scoring}. Wiley.
+\end{thebibliography}
+
+\end{document}
