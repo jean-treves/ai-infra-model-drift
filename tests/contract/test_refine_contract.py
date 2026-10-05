@@ -26,6 +26,14 @@ PART_A = [
     ("EQIX", "SARIMAXModel", 2079, 0.086393, 0.086801, -0.046768, 0.962703),
     ("NVDA", "XGBoostModel", 2079, 0.197826, 0.225950, -1.447158, 0.148004),
 ]
+# (ticker, model, rows of block 0, non-positive forecasts after it)
+DROPPED = [("AMAT", "LSTMModel", 63, 330), ("AMAT", "SARIMAXModel", 63, 0),
+           ("VRT", "LSTMModel", 63, 250)]
+# (model, h, rows, RMSE of the log error, RMSE of the anchored random walk), tickers pooled
+HORIZONS = [("SARIMAXModel", 1, 322, 0.017825, 0.032538),
+            ("SARIMAXModel", 63, 322, 0.187959, 0.255944),
+            ("XGBoostModel", 1, 322, 0.041294, 0.032538),
+            ("LSTMModel", 21, 322, 0.969215, 0.130890)]
 # The conclusion's computed lines (tickers sorted; part A only: it does not move with the prices).
 VERDICTS = (
     "Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = AMAT, ASML, LRCX, MU, "
@@ -88,6 +96,31 @@ def test_part_a_reproduces_the_reference_on_the_real_forecasts(analysis: ModuleT
         assert row["p_value"] == pytest.approx(p_value, abs=1e-4), (ticker, model)
     first_exit = rows.loc[("AMAT", "SARIMAXModel"), "cusum_first_exit"]
     assert pd.Timestamp(first_exit) == pd.Timestamp("2018-09-25")
+    # Block 0 has no anchor; the LSTM's zeros are horizons 1-10 of every block (its predict pads
+    # the first lstm_seq_len outputs with 0, drift_pipeline.py).
+    for ticker, model, first_block, nonpositive in DROPPED:
+        row = rows.loc[(ticker, model)]
+        assert (int(row["dropped_first_block"]), int(row["dropped_nonpositive"])) == (
+            first_block, nonpositive), (ticker, model)
+
+
+def test_part_a_refuses_a_duplicate_or_a_broken_block(analysis: ModuleType) -> None:
+    predictions = pd.read_parquet(ROOT / "output" / "predictions.parquet")
+    with pytest.raises(ValueError):
+        analysis.part_a(pd.concat([predictions, predictions.iloc[[0]]], ignore_index=True))
+    with pytest.raises(ValueError):  # one series one row short of its last block
+        analysis.part_a(predictions.drop(index=predictions.index[-1]))
+
+
+def test_rmse_by_horizon_matches_the_reference(analysis: ModuleType) -> None:
+    table = analysis.rmse_by_horizon(pd.read_parquet(ROOT / "output" / "predictions.parquet"))
+    rows = table.set_index(["model", "h"])
+    for model, h, n, rmse, rmse_rw in HORIZONS:
+        row = rows.loc[(model, h)]
+        assert int(row["n"]) == n, (model, h)
+        assert row["rmse"] == pytest.approx(rmse, abs=1e-6), (model, h)
+        assert row["rmse_rw"] == pytest.approx(rmse_rw, abs=1e-6), (model, h)
+    assert ("LSTMModel", 1) not in rows.index  # only padding zeros there: nothing is left
 
 
 def _windows(prices: Path) -> tuple[np.ndarray, np.ndarray]:
