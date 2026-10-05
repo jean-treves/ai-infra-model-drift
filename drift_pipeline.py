@@ -407,6 +407,11 @@ class FinBERTAnalyzer:
     MAX_CHUNK = 510
 
     def __init__(self):
+        # Loaded on first use: with cache/sentiment_panel.parquet present, nothing is scored and
+        # the ~440 MB model is neither downloaded nor loaded.
+        self.tokenizer = self.model = self.pipe = None
+
+    def _load(self) -> None:
         log.info('Loading FinBERT model...')
         self.tokenizer = BertTokenizer.from_pretrained('yiyanghkust/finbert-tone')
         self.model = BertForSequenceClassification.from_pretrained(
@@ -438,6 +443,8 @@ class FinBERTAnalyzer:
         if not text or len(text.strip()) < 10:
             return 0.0
 
+        if self.pipe is None:
+            self._load()
         token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         chunks = [
             token_ids[i:i + self.MAX_CHUNK]
@@ -1140,8 +1147,12 @@ class LSTMModel:
         if self.net is None:
             return self.fit(X, y)
 
-        x_scaled = self.scaler_x.transform(X.values)
-        y_scaled = self.scaler_y.transform(y.values.reshape(-1, 1)).flatten()
+        # Re-fit the scalers on this window, as SARIMAX and XGBoost only ever see their window.
+        # Scalers frozen on the first window (2016-17) left later targets hundreds of standard
+        # deviations away (NVDA ~5 -> ~190 USD): the net could not follow and its log error
+        # reached 0.4-1.7, worse than a random walk on every ticker (run of 2026-08-15).
+        x_scaled = self.scaler_x.fit_transform(X.values)
+        y_scaled = self.scaler_y.fit_transform(y.values.reshape(-1, 1)).flatten()
         x_seq, y_seq = self._make_sequences(x_scaled, y_scaled)
 
         if len(x_seq) == 0:
@@ -1288,7 +1299,14 @@ def walk_forward_validate(df: pd.DataFrame, ticker: str, model_class,
             else:
                 raise ValueError(f'Unknown model: {model_class}')
 
-            pred = m.predict(test[features])
+            if model_class is LSTMModel:
+                # predict() zero-pads its first seq_len outputs, which were saved as forecasts
+                # (0.0 at horizons 1-10 of every block); the training window's last seq_len rows
+                # give those days the context they lack.
+                context = pd.concat([train[features].tail(m.seq_len), test[features]])
+                pred = m.predict(context)[m.seq_len:]
+            else:
+                pred = m.predict(test[features])
             actual = test[target].values
             for d, a, p in zip(test['date'].values, actual, pred):
                 records.append({
