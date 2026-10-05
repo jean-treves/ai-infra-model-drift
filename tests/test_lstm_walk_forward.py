@@ -38,3 +38,16 @@ def test_the_scalers_follow_the_window_instead_of_the_first_one() -> None:
     assert model.scaler_y.mean_[0] == pytest.approx(panel["Close"][-252:].mean())
     assert model.scaler_y.mean_[0] > 3 * first_mean
     assert CFG.lstm_seq_len == model.seq_len
+
+
+def test_a_forecast_never_sees_a_later_day() -> None:
+    """Review E2E-25 (6): the context and the scalers come from the past only."""
+    panel = _panel()
+    base = walk_forward_validate(panel, "T", LSTMModel, FEATURES)
+    j = len(panel) - 20  # inside the last test block: no later training window sees it
+    moved = panel.copy()
+    moved.loc[j:, "f1"] += 5.0  # day j and every day after it change
+    after = walk_forward_validate(moved, "T", LSTMModel, FEATURES)
+    upto = base["date"] <= panel.loc[j, "date"]  # day j's forecast only reads days before j
+    np.testing.assert_array_equal(base.loc[upto, "predicted"], after.loc[upto, "predicted"])
+    assert not np.allclose(base.loc[~upto, "predicted"], after.loc[~upto, "predicted"])
