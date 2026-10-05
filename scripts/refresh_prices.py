@@ -3,7 +3,8 @@
 Full re-download per ticker, split- and dividend-adjusted (``auto_adjust=True``): appending new
 rows to an old adjusted history would leave a jump at every dividend since the last fetch.
 Writes ``cache/prices_<T>.parquet`` and ``cache/refresh_report.json`` (rows, date range, rows
-dropped and why). Run from the project root: ``.venv/bin/python scripts/refresh_prices.py``.
+dropped and why). Run from the project root, isolated: ``.venv/bin/python -I scripts/refresh_prices.py``
+(``-I``: the script's folder is not put on ``sys.path``, so a ``scripts/pandas.py`` cannot shadow pandas).
 """
 
 from __future__ import annotations
@@ -44,8 +45,17 @@ def fetch_yf(ticker: str, start: str) -> pd.DataFrame:
     return yf.Ticker(ticker).history(start=start, auto_adjust=True)
 
 
+PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
+ERROR_CHARS = 200  # a Yahoo error can carry a whole page: the report keeps the head only
+
+
 def clean(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Naive dates, one row per date, positive closes only; every dropped row counted.
+    """Naive dates, one row per date, valid prices and volume only; every dropped row counted.
+
+    Invalid rows (a NaN or non-positive Open/High/Low/Close, a NaN or negative Volume) go first
+    and duplicates after: filtering after deduplicating would lose a date whose first row is
+    bad and second one good. Each row is counted under one reason, in that order, so that
+    ``rows`` plus the ``dropped_*`` counts equal the rows downloaded.
 
     Parameters
     ----------
@@ -64,21 +74,61 @@ def clean(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, dict[str, Any]]
     index = pd.DatetimeIndex(df.index)
     df.index = index.tz_localize(None) if index.tz is not None else index
     df = df.rename_axis("date").reset_index()
+    bad_price = ~(df[PRICE_COLUMNS] > 0).all(axis=1)  # NaN > 0 is False: NaN is dropped too
+    bad_volume = ~bad_price & ~(df["Volume"] >= 0)
+    df = df[~bad_price & ~bad_volume]
     duplicates = int(df.duplicated("date").sum())
-    df = df.drop_duplicates("date")
-    bad = df["Close"].isna() | (df["Close"] <= 0)
-    df = df[~bad].sort_values("date").reset_index(drop=True)
+    df = df.drop_duplicates("date").sort_values("date").reset_index(drop=True)
     df["ticker"] = ticker
-    stats = {"rows": len(df), "dropped_duplicates": duplicates,
-             "dropped_nonpositive_or_nan_close": int(bad.sum()),
+    stats = {"rows": len(df), "dropped_bad_price": int(bad_price.sum()),
+             "dropped_bad_volume": int(bad_volume.sum()), "dropped_duplicates": duplicates,
              "first": str(df["date"].min().date()) if len(df) else None,
              "last": str(df["date"].max().date()) if len(df) else None}
+    for reason in ("dropped_bad_price", "dropped_bad_volume", "dropped_duplicates"):
+        if stats[reason]:
+            logger.warning("%s: %d lignes écartées (%s)", ticker, stats[reason], reason)
     return df, stats
+
+
+def _truncated(df: pd.DataFrame, previous: Path) -> dict[str, Any] | None:
+    """Facts about ``previous`` when ``df`` has fewer rows or starts later; else ``None``.
+
+    The comparison is with the file on disk, not with ``START``: a ticker listed after 2014
+    legitimately starts later than ``START``. An unreadable previous file is replaced.
+    """
+    if not previous.exists():
+        return None
+    try:
+        old = pd.read_parquet(previous, columns=["date"])["date"]
+    except (OSError, ValueError, KeyError) as exc:
+        logger.warning("%s illisible, remplacé (%s)", previous.name, exc)
+        return None
+    if len(df) >= len(old) and df["date"].min() <= old.min():
+        return None
+    return {"rows_previous": len(old), "first_previous": str(old.min().date())}
+
+
+def _refresh_one(ticker: str, cache: Path, fetch: Callable[[str, str], pd.DataFrame]) -> dict[str, Any]:
+    """One ticker's stats, or ``{"error": ...}`` with its previous parquet left as it was."""
+    raw = fetch(ticker, START)
+    if raw.empty:
+        return {"error": "aucune donnée"}
+    df, stats = clean(raw, ticker)
+    if df.empty:  # every row dropped: keep the previous parquet rather than overwrite it
+        return {"error": "aucune ligne valide", **stats}
+    target = cache / f"prices_{ticker}.parquet"
+    if (old := _truncated(df, target)) is not None:
+        return {"error": "téléchargement tronqué", **old, **stats}
+    df.to_parquet(target)
+    return stats
 
 
 def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
             now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> dict[str, Any]:
     """Re-download every watchlist ticker into ``cache`` and write the refresh report.
+
+    A ticker whose download raises (a Yahoo rate limit, a network error) is reported and the
+    others go on: its previous parquet stays, and the report is always written.
 
     Parameters
     ----------
@@ -98,19 +148,13 @@ def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
     report: dict[str, Any] = {"generated_at": now().isoformat(timespec="seconds"), "start": START,
                               "tickers": {}}
     for ticker in TICKERS:
-        raw = fetch(ticker, START)
-        if raw.empty:
-            logger.warning("%s: aucune donnée", ticker)
-            report["tickers"][ticker] = {"error": "aucune donnée"}
-            continue
-        df, stats = clean(raw, ticker)
-        if df.empty:  # every row dropped: keep the previous parquet rather than overwrite it
-            logger.warning("%s: aucune ligne valide (%s)", ticker, stats)
-            report["tickers"][ticker] = {"error": "aucune ligne valide", **stats}
-            continue
-        df.to_parquet(cache / f"prices_{ticker}.parquet")
-        logger.info("%s: %s", ticker, stats)
-        report["tickers"][ticker] = stats
+        try:
+            result = _refresh_one(ticker, cache, fetch)
+        except Exception as exc:  # noqa: BLE001 - yfinance, curl and pyarrow share no base class
+            logger.error("%s: échec (%s: %s)", ticker, type(exc).__name__, exc)
+            result = {"error": f"{type(exc).__name__}: {exc}"[:ERROR_CHARS]}
+        (logger.warning if "error" in result else logger.info)("%s: %s", ticker, result)
+        report["tickers"][ticker] = result
     (cache / "refresh_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
     return report
 
