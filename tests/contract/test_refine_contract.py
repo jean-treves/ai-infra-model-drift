@@ -15,6 +15,7 @@ from types import ModuleType
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,6 +26,15 @@ PART_A = [
     ("EQIX", "SARIMAXModel", 2079, 0.086393, 0.086801, -0.046768, 0.962703),
     ("NVDA", "XGBoostModel", 2079, 0.197826, 0.225950, -1.447158, 0.148004),
 ]
+# The conclusion's computed lines (tickers sorted; part A only: it does not move with the prices).
+VERDICTS = (
+    "Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = AMAT, ASML, LRCX, MU, "
+    "NVDA, TSM, WDC ; XGBoostModel = AMAT, ASML, LRCX ; LSTMModel = aucun",
+    "Font pire qu'elle (DM > 0, p < 0,05) : SARIMAXModel = aucun ; XGBoostModel = aucun ; "
+    "LSTMModel = AMAT, ASML, CIEN, EQIX, LRCX, MU, NVDA, TSM, VRT",
+    "Ruptures CUSUM (bornes à 5 %) : 30/30 paires",
+)
+LAST_FORECAST, FIRST_POST = "2026-04-13", "2026-04-14"
 
 
 @pytest.fixture(scope="module")
@@ -76,3 +86,46 @@ def test_part_a_reproduces_the_reference_on_the_real_forecasts(analysis: ModuleT
         assert row["rmse_rw"] == pytest.approx(rmse_rw, abs=1e-6), (ticker, model)
         assert row["dm"] == pytest.approx(dm, abs=1e-4), (ticker, model)
         assert row["p_value"] == pytest.approx(p_value, abs=1e-4), (ticker, model)
+    first_exit = rows.loc[("AMAT", "SARIMAXModel"), "cusum_first_exit"]
+    assert pd.Timestamp(first_exit) == pd.Timestamp("2018-09-25")
+
+
+def _windows(prices: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Log returns over the whole series, then the last 252 up to the last forecast, and after."""
+    frame = pd.read_parquet(prices, columns=["date", "Close"]).sort_values("date")
+    close = frame["Close"].to_numpy()
+    returns = pd.Series(np.log(close[1:] / close[:-1]), index=pd.to_datetime(frame["date"])[1:])
+    return (returns[returns.index <= LAST_FORECAST].tail(252).to_numpy(),
+            returns[returns.index >= FIRST_POST].to_numpy())
+
+
+def test_part_b_uses_the_recipe_windows(analysis: ModuleType) -> None:
+    table = analysis.part_b(ROOT / "cache").set_index("ticker")
+    prices = sorted((ROOT / "cache").glob("prices_*.parquet"))
+    assert len(prices) == 10 and len(table) == 10
+    for path in prices:
+        reference, current = _windows(path)
+        row = table.loc[path.stem.removeprefix("prices_")]
+        assert len(reference) == 252 and int(row["n_post"]) == len(current) >= 20, path.name
+        assert row["psi"] == pytest.approx(analysis.psi(reference, current), rel=1e-9), path.name
+        assert row["ks_stat"] == pytest.approx(stats.ks_2samp(reference, current).statistic,
+                                               rel=1e-9), path.name
+        assert row["vol_ratio"] == pytest.approx(current.std(ddof=1) / reference.std(ddof=1),
+                                                 rel=1e-9), path.name
+        # Yurdakul (2018): n·m/(n+m)·PSI is chi2(k-1) without drift; at 252 and ~120 returns the
+        # fixed 0.25 of Siddiqi (2006) sits barely above the 5 % noise level (about 0.21).
+        crit = stats.chi2.ppf(0.95, 9) * (1 / len(reference) + 1 / len(current))
+        assert row["psi_crit"] == pytest.approx(crit, rel=1e-9), path.name
+
+
+def test_the_conclusion_states_the_computed_verdicts(analysis: ModuleType) -> None:
+    [*_, report] = sorted(ROOT.glob("results/refine_*.md")) or [None]
+    assert report is not None, "results/refine_<date>.md est absent"
+    text = report.read_text()
+    for line in VERDICTS:
+        assert line in text
+    table = analysis.part_b(ROOT / "cache")
+    drifting = ", ".join(sorted(table.loc[table["psi"] > 0.25, "ticker"])) or "aucun"
+    assert f"Dérivent (PSI > 0,25) : {drifting}" in text
+    beyond = ", ".join(sorted(table.loc[table["psi"] > table["psi_crit"], "ticker"])) or "aucun"
+    assert f"PSI au-delà du bruit à 5 % (Yurdakul 2018) : {beyond}" in text
