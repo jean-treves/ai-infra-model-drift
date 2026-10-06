@@ -51,10 +51,10 @@ Per-regime RMSE, price units, pooled across tickers — comparable across regime
 | LSTM | 22.1 | 54.7 | 42.0 | 96.3 |
 
 **Rerun of 2026-10-06 (LSTM fix).** Two bugs made the LSTM look about 3× worse than it is:
-- `predict()` zero-padded its first `lstm_seq_len` = 10 outputs, and the walk-forward saved those zeros as forecasts: 0.0 at horizons 1–10 of every 63-day block, 340 rows per ticker. The training window's last rows now give those days their context.
+- `predict()` zero-padded its first `lstm_seq_len` = 10 outputs, and the walk-forward saved those zeros as forecasts: 0.0 at horizons 1–10 of every 63-day block, 340 rows per ticker (260 for VRT, which listed later). The training window's last rows now give those days their context.
 - `fit_incremental` kept the scalers of the first window (2016–17), so later prices sat far out of range (NVDA ~5 → ~190 USD). They are now re-fitted on each window, like the other models.
 
-Before the fix the LSTM row read 64.8 / 170.6 / 172.1 / 294.7. SARIMAX moved slightly (R2 23.5 → 25.0, R1 9.9 → 10.0) because scipy went from 1.15.3, which no longer loads under macOS 27, to 1.18.1, whose optimiser converges differently on some windows. Within one environment two passes stay bit-identical. Against a random walk anchored at each block's start (log error, Diebold–Mariano with the Harvey–Leybourne–Newbold correction, h = 63), SARIMAX wins on 7 of 10 tickers, XGBoost on 3, and the LSTM loses on 9.
+Before the fix the LSTM row read 64.8 / 170.6 / 172.1 / 294.7. SARIMAX moved slightly (R1 9.9 → 10.0, R2 23.5 → 25.0, R4 40.3 → 40.2; one more Page-Hinkley alarm in R4), most likely because scipy went from 1.15.3, which no longer loads under macOS 27, to 1.18.1, whose optimiser can converge differently on some windows. Within one environment two passes stay bit-identical. Against a random walk anchored at each block's start (log error, Diebold–Mariano with the Harvey–Leybourne–Newbold correction, h = 63), SARIMAX wins on 7 of 10 tickers, XGBoost on 3, and the LSTM loses on 9.
 
 Page-Hinkley alarms on standardised residuals, an independent sequential detector:
 
