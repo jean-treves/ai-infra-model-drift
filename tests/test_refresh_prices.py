@@ -31,10 +31,11 @@ def test_refresh_writes_clean_prices_and_a_report(tmp_path: Path) -> None:
     assert list(df["date"].dt.strftime("%Y-%m-%d")) == ["2026-09-01", "2026-09-02"]
     assert set(df["ticker"]) == {"NVDA"} and df["date"].dt.tz is None
     assert report["tickers"]["NVDA"] == {"rows": 2, "dropped_bad_price": 1, "dropped_bad_volume": 0,
-                                         "dropped_duplicates": 1,
+                                         "dropped_session_open": 0, "dropped_duplicates": 1,
                                          "first": "2026-09-01", "last": "2026-09-02"}
     saved = json.loads((tmp_path / "refresh_report.json").read_text())
     assert saved["start"] == "2014-01-01" and saved["generated_at"].startswith("2026-09-28")
+    assert saved["last_closed_session"] == "2026-09-27"  # 2026-09-28 00:00 UTC = 20:00 ET the 27th
 
 
 def test_a_ticker_without_data_is_reported_not_fatal(tmp_path: Path) -> None:
@@ -169,3 +170,28 @@ def test_a_longer_download_replaces_the_previous_file_and_an_unreadable_one_is_r
     assert report["tickers"]["NVDA"]["rows"] == 2 and report["tickers"]["MU"]["rows"] == 2
     assert len(pd.read_parquet(tmp_path / "prices_NVDA.parquet")) == 2
     assert len(pd.read_parquet(tmp_path / "prices_MU.parquet")) == 2
+
+
+@pytest.mark.parametrize(("utc", "kept"), [
+    ("2026-09-03T14:30", ["09-01", "09-02"]),  # 10:30 ET: the 09-03 bar is the session in progress
+    ("2026-09-03T20:20", ["09-01", "09-02", "09-03"]),  # 16:20 ET: closed and published
+])
+def test_the_session_in_progress_is_never_taken_for_a_close(utc: str, kept: list[str]) -> None:
+    """Yahoo serves today's bar during the session, its Close being the last trade."""
+    from refresh_prices import clean, last_closed_session
+
+    closed = last_closed_session(datetime.fromisoformat(utc).replace(tzinfo=UTC))
+    df, stats = clean(_history(), "X", last_closed=closed)
+    assert list(df["date"].dt.strftime("%m-%d")) == kept
+    assert stats["dropped_session_open"] == 3 - len(kept)
+    assert stats["rows"] + sum(v for k, v in stats.items() if k.startswith("dropped_")) == 4
+
+
+def test_a_session_dropped_is_no_truncation_of_a_history_that_had_it(tmp_path: Path) -> None:
+    """A file written during a session holds the bar in progress; the closed history replaces it."""
+    refresh(tmp_path, fetch=lambda t, s: _history(), now=lambda: datetime(2026, 9, 3, 21, tzinfo=UTC))
+    report = refresh(tmp_path, fetch=lambda t, s: _history(),
+                     now=lambda: datetime(2026, 9, 3, 14, 30, tzinfo=UTC))
+    assert "error" not in report["tickers"]["NVDA"]
+    df = pd.read_parquet(tmp_path / "prices_NVDA.parquet")
+    assert df["date"].max() == pd.Timestamp("2026-09-02")
