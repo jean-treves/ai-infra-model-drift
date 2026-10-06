@@ -8,7 +8,7 @@
 
 ## Three findings
 
-**1 · Every model degrades ~4× from the calm baseline to the AI boom.** SARIMAX stays the most robust (RMSE 9.9 → 40.3) and beats a fully-tuned XGBoost everywhere except the rate-hike regime. A 100-trial-per-window hyperparameter search does not rescue the tree model, and the LSTM is never competitive.
+**1 · Every model degrades ~4× from the calm baseline to the AI boom.** SARIMAX stays the most robust (RMSE 10.0 → 40.2) and beats a fully-tuned XGBoost everywhere except the rate-hike regime. A 100-trial-per-window hyperparameter search does not rescue the tree model, and the LSTM, even after the 2026-10-06 fix below, is never competitive.
 
 **2 · Sector beta dominates every regime, but it does not simply grow.** Mean |SHAP| of the SOXX index peaks under **COVID/ZIRP (22.5)**, collapses during the rate hikes (6.5), and only partly recovers in the AI boom (18.2). The tidy story — beta rising monotonically into an AI-driven market — is not what the data says.
 
@@ -46,21 +46,27 @@ Per-regime RMSE, price units, pooled across tickers — comparable across regime
 
 | Model | R1 baseline | R2 COVID/ZIRP | R3 rate hikes | R4 AI boom |
 |---|---|---|---|---|
-| SARIMAX | **9.9** | **23.5** | 25.1 | **40.3** |
+| SARIMAX | **10.0** | **25.0** | 25.1 | **40.2** |
 | XGBoost | 13.7 | 26.8 | **21.7** | 55.1 |
-| LSTM | 64.8 | 170.6 | 172.1 | 294.7 |
+| LSTM | 22.1 | 54.7 | 42.0 | 96.3 |
+
+**Rerun of 2026-10-06 (LSTM fix).** Two bugs made the LSTM look about 3× worse than it is:
+- `predict()` zero-padded its first `lstm_seq_len` = 10 outputs, and the walk-forward saved those zeros as forecasts: 0.0 at horizons 1–10 of every 63-day block, 340 rows per ticker. The training window's last rows now give those days their context.
+- `fit_incremental` kept the scalers of the first window (2016–17), so later prices sat far out of range (NVDA ~5 → ~190 USD). They are now re-fitted on each window, like the other models.
+
+Before the fix the LSTM row read 64.8 / 170.6 / 172.1 / 294.7. SARIMAX moved slightly (R2 23.5 → 25.0, R1 9.9 → 10.0) because scipy went from 1.15.3, which no longer loads under macOS 27, to 1.18.1, whose optimiser converges differently on some windows. Within one environment two passes stay bit-identical. Against a random walk anchored at each block's start (log error, Diebold–Mariano with the Harvey–Leybourne–Newbold correction, h = 63), SARIMAX wins on 7 of 10 tickers, XGBoost on 3, and the LSTM loses on 9.
 
 Page-Hinkley alarms on standardised residuals, an independent sequential detector:
 
 | Model | R1 | R2 | R3 | R4 |
 |---|---|---|---|---|
-| SARIMAX | 33 | 71 | 81 | **133** |
+| SARIMAX | 33 | 71 | 81 | **134** |
 | XGBoost | 31 | 66 | 75 | **134** |
-| LSTM | 21 | 31 | 43 | **99** |
+| LSTM | 25 | 52 | 65 | **112** |
 
 `fed_funds` separates completely from its baseline (KS = 1.000): the effective rate moved from [0.07, 2.42] in 2014–19 to [3.64, 5.33] in 2024–26, with no overlap. Its PSI, computed at the series' native monthly frequency, is 10.6 / 8.1 / 15.2 across R2 / R3 / R4.
 
-📄 **[Full written report (PDF)](docs/drift-report.pdf)** — problem framing, literature, formulas, results, limitations.
+📄 **[Full written report (PDF)](docs/drift-report.pdf)**: problem framing, literature, formulas, results, limitations. It predates the 2026-10-06 rerun, so its LSTM figures are the pre-fix ones.
 
 ## Run it
 
