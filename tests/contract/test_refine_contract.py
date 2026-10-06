@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 from types import ModuleType
 
@@ -111,6 +112,26 @@ def analysis() -> ModuleType:
     return module
 
 
+def _files(folder: Path) -> dict[str, tuple[int, int]]:
+    return {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in folder.rglob("*") if p.is_file()} if folder.is_dir() else {}
+
+
+def test_importing_the_analysis_writes_nothing() -> None:
+    """The analysis runs under ``__main__`` only: run 12 rewrote its report on every import,
+    the contract's included (review of 2026-10-06)."""
+    script = _dated("analysis", ".py")
+    if not script.is_file():
+        pytest.fail(f"{script.relative_to(ROOT)} est absent")
+    before = {**_files(ROOT / "results"), **_files(ROOT / "analysis")}
+    spec = importlib.util.spec_from_file_location("refine_import_probe", script)
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    after = {**_files(ROOT / "results"), **_files(ROOT / "analysis")}
+    changed = sorted(k for k in before.keys() | after.keys()
+                     if before.get(k) != after.get(k) and "__pycache__" not in k)
+    assert not changed, f"l'import du module a écrit : {changed[:5]}"
+
+
 @pytest.mark.parametrize(("h", "stat"), [(1, 14.192219949545867), (5, 17.27345089383744),
                                          (63, 14.831345923439235)])
 def test_diebold_mariano_matches_the_reference(analysis: ModuleType, h: int, stat: float) -> None:
@@ -204,6 +225,16 @@ def test_part_b_uses_the_recipe_windows(analysis: ModuleType) -> None:
         # fixed 0.25 of Siddiqi (2006) sits barely above the 5 % noise level (about 0.21).
         crit = stats.chi2.ppf(0.95, 9) * (1 / len(reference) + 1 / len(current))
         assert row["psi_crit"] == pytest.approx(crit, rel=1e-9), path.name
+
+
+def test_the_report_is_stamped_and_dated() -> None:
+    """Generation time and both parts' date ranges (CLAUDE.md of the repo: date-stamp outputs)."""
+    report = _dated("results", ".md")
+    assert report.is_file(), f"{report.relative_to(ROOT)} est absent"
+    text = report.read_text()
+    assert re.search(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", text), "horodatage absent"
+    for day in ("2017-10-03", LAST_FORECAST, FIRST_POST):  # part A's range, part B's start
+        assert day in text, f"plage de dates absente : {day}"
 
 
 def test_the_conclusion_states_the_computed_verdicts(analysis: ModuleType) -> None:
