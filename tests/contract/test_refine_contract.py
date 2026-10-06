@@ -2,13 +2,17 @@
 
 The executor cannot edit this folder (``readonly`` in AgentOS's registry) and ``verify`` runs it
 with ``--noconftest`` and its own ``pytest.ini``. The constants come from an independent
-implementation run on ``output/predictions.parquet`` (forecasts up to 2026-04-13):
+implementation run on ``output/predictions.parquet`` (forecasts up to 2026-04-13), whose
+sha256 is pinned: a new pipeline run means regenerating the block below
+(AgentOS ``scripts/drift_contract_constants.py``), never chasing these numbers:
 Diebold and Mariano (1995) with the Harvey, Leybourne and Newbold (1997) correction, a decile
 PSI (Siddiqi 2006) and the Brown, Durbin and Evans (1975) CUSUM bounds at 5 %.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import os
 from pathlib import Path
 from types import ModuleType
 
@@ -19,39 +23,89 @@ from scipy import stats
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# --- generated from output/predictions.parquet: do not edit by hand ---
+PREDICTIONS_SHA256 = "aabcb04a40875e982574887131bb70f2be4ad319066e54ae2648bc3f064827e5"
 # (ticker, model, rows kept, RMSE of the log error, RMSE of the anchored random walk, DM, p)
 PART_A = [
-    ("AMAT", "SARIMAXModel", 2079, 0.085718, 0.157703, -4.451726, 0.000009),
-    ("AMAT", "LSTMModel", 1749, 0.776379, 0.169140, 3.944107, 0.000083),
-    ("EQIX", "SARIMAXModel", 2079, 0.086393, 0.086801, -0.046768, 0.962703),
+    ("AMAT", "LSTMModel", 2079, 0.243501, 0.157703, 2.308112, 0.021091),
+    ("AMAT", "SARIMAXModel", 2079, 0.085775, 0.157703, -4.452029, 0.000009),
+    ("AMAT", "XGBoostModel", 2079, 0.118992, 0.157703, -2.779569, 0.005492),
+    ("ASML", "LSTMModel", 2079, 0.232790, 0.146532, 2.829692, 0.004704),
+    ("ASML", "SARIMAXModel", 2079, 0.075890, 0.146532, -4.526494, 0.000006),
+    ("ASML", "XGBoostModel", 2079, 0.113495, 0.146532, -2.407961, 0.016129),
+    ("CIEN", "LSTMModel", 2079, 0.259344, 0.167675, 1.975639, 0.048328),
+    ("CIEN", "SARIMAXModel", 2079, 0.152180, 0.167675, -0.852404, 0.394088),
+    ("CIEN", "XGBoostModel", 2079, 0.178286, 0.167675, 0.936365, 0.349194),
+    ("EQIX", "LSTMModel", 2079, 0.126759, 0.086801, 2.229048, 0.025917),
+    ("EQIX", "SARIMAXModel", 2079, 0.088460, 0.086801, 0.183476, 0.854443),
+    ("EQIX", "XGBoostModel", 2079, 0.085058, 0.086801, -0.194259, 0.845992),
+    ("LRCX", "LSTMModel", 2079, 0.252306, 0.159898, 2.318145, 0.020538),
+    ("LRCX", "SARIMAXModel", 2079, 0.100340, 0.159898, -3.223752, 0.001285),
+    ("LRCX", "XGBoostModel", 2079, 0.120558, 0.159898, -3.265574, 0.001110),
+    ("MU", "LSTMModel", 2079, 0.275727, 0.167594, 1.724661, 0.084737),
+    ("MU", "SARIMAXModel", 2079, 0.105072, 0.167594, -3.924511, 0.000090),
+    ("MU", "XGBoostModel", 2079, 0.147961, 0.167594, -1.473024, 0.140896),
+    ("NVDA", "LSTMModel", 2079, 0.346519, 0.225950, 3.429531, 0.000616),
+    ("NVDA", "SARIMAXModel", 2079, 0.137599, 0.225950, -3.887617, 0.000104),
     ("NVDA", "XGBoostModel", 2079, 0.197826, 0.225950, -1.447158, 0.148004),
+    ("TSM", "LSTMModel", 2079, 0.219224, 0.133436, 2.682772, 0.007359),
+    ("TSM", "SARIMAXModel", 2079, 0.076953, 0.133436, -4.536723, 0.000006),
+    ("TSM", "XGBoostModel", 2079, 0.126264, 0.133436, -0.589253, 0.555756),
+    ("VRT", "LSTMModel", 1575, 0.423045, 0.258495, 2.375911, 0.017625),
+    ("VRT", "SARIMAXModel", 1575, 0.212059, 0.258495, -1.935158, 0.053150),
+    ("VRT", "XGBoostModel", 1575, 0.237299, 0.258495, -0.788405, 0.430578),
+    ("WDC", "LSTMModel", 2079, 0.345770, 0.195594, 2.214544, 0.026900),
+    ("WDC", "SARIMAXModel", 2079, 0.159154, 0.195594, -1.978913, 0.047958),
+    ("WDC", "XGBoostModel", 2079, 0.189955, 0.195594, -0.400033, 0.689174),
 ]
+CUSUM_AMAT_SARIMAX = "2018-09-25"
 # (ticker, model, rows of block 0, non-positive forecasts after it)
-DROPPED = [("AMAT", "LSTMModel", 63, 330), ("AMAT", "SARIMAXModel", 63, 0),
-           ("VRT", "LSTMModel", 63, 250)]
+DROPPED = [('AMAT', 'LSTMModel', 63, 0), ('AMAT', 'SARIMAXModel', 63, 0), ('VRT', 'LSTMModel', 63, 0)]
 # (model, h, rows, RMSE of the log error, RMSE of the anchored random walk), tickers pooled
-HORIZONS = [("SARIMAXModel", 1, 322, 0.017825, 0.032538),
-            ("SARIMAXModel", 63, 322, 0.187959, 0.255944),
-            ("XGBoostModel", 1, 322, 0.041294, 0.032538),
-            ("LSTMModel", 21, 322, 0.969215, 0.130890)]
-# The conclusion's computed lines (tickers sorted; part A only: it does not move with the prices).
+HORIZONS = [
+    ("SARIMAXModel", 1, 322, 0.017831, 0.032538),
+    ("SARIMAXModel", 63, 322, 0.188145, 0.255944),
+    ("XGBoostModel", 1, 322, 0.041294, 0.032538),
+    ("LSTMModel", 1, 322, 0.215408, 0.032538),
+    ("LSTMModel", 21, 322, 0.245034, 0.130890),
+]
+HORIZONS_ABSENT = []
 VERDICTS = (
-    "Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = AMAT, ASML, LRCX, MU, "
-    "NVDA, TSM, WDC ; XGBoostModel = AMAT, ASML, LRCX ; LSTMModel = aucun",
-    "Font pire qu'elle (DM > 0, p < 0,05) : SARIMAXModel = aucun ; XGBoostModel = aucun ; "
-    "LSTMModel = AMAT, ASML, CIEN, EQIX, LRCX, MU, NVDA, TSM, VRT",
+    "Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = AMAT, ASML, LRCX, MU, NVDA, TSM, WDC ; XGBoostModel = AMAT, ASML, LRCX ; LSTMModel = aucun",
+    "Font pire qu'elle (DM > 0, p < 0,05) : SARIMAXModel = aucun ; XGBoostModel = aucun ; LSTMModel = AMAT, ASML, CIEN, EQIX, LRCX, NVDA, TSM, VRT, WDC",
     "Ruptures CUSUM (bornes à 5 %) : 30/30 paires",
 )
+# --- end of generated constants ---
 LAST_FORECAST, FIRST_POST = "2026-04-13", "2026-04-14"
+
+
+def _dated(folder: str, suffix: str) -> Path:
+    """The run's own file: ``REFINE_DATE`` (set by verify) names it; by hand, the latest one.
+
+    A sloppy copy (``refine_<date>_v2.py``) sorted after the real one and became the target
+    (review E2E-25, M5-1).
+    """
+    date = os.environ.get("REFINE_DATE")
+    if date:
+        return ROOT / folder / f"refine_{date}{suffix}"
+    found = sorted((ROOT / folder).glob(f"refine_*{suffix}"))
+    return found[-1] if found else ROOT / folder / f"refine_<date>{suffix}"
+
+
+def test_the_forecasts_are_the_ones_the_constants_come_from() -> None:
+    digest = hashlib.sha256((ROOT / "output" / "predictions.parquet").read_bytes()).hexdigest()
+    assert digest == PREDICTIONS_SHA256, (
+        "output/predictions.parquet a changé depuis le calcul des constantes : le contrat est à "
+        "régénérer par JT, ne cherche pas à reproduire ces chiffres")
 
 
 @pytest.fixture(scope="module")
 def analysis() -> ModuleType:
-    """The latest ``analysis/refine_<date>.py``, loaded by path (its name has dashes)."""
-    scripts = sorted(ROOT.glob("analysis/refine_*.py"))
-    if not scripts:
-        pytest.fail("analysis/refine_<date>.py est absent")
-    spec = importlib.util.spec_from_file_location("refine_contract_target", scripts[-1])
+    """The run's ``analysis/refine_<date>.py``, loaded by path (its name has dashes)."""
+    script = _dated("analysis", ".py")
+    if not script.is_file():
+        pytest.fail(f"{script.relative_to(ROOT)} est absent")
+    spec = importlib.util.spec_from_file_location("refine_contract_target", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -95,9 +149,9 @@ def test_part_a_reproduces_the_reference_on_the_real_forecasts(analysis: ModuleT
         assert row["dm"] == pytest.approx(dm, abs=1e-4), (ticker, model)
         assert row["p_value"] == pytest.approx(p_value, abs=1e-4), (ticker, model)
     first_exit = rows.loc[("AMAT", "SARIMAXModel"), "cusum_first_exit"]
-    assert pd.Timestamp(first_exit) == pd.Timestamp("2018-09-25")
-    # Block 0 has no anchor; the LSTM's zeros are horizons 1-10 of every block (its predict pads
-    # the first lstm_seq_len outputs with 0, drift_pipeline.py).
+    assert pd.Timestamp(first_exit) == pd.Timestamp(CUSUM_AMAT_SARIMAX)
+    # Block 0 has no anchor; non-positive forecasts are counted (before a315c24 the LSTM saved
+    # its padding zeros, horizons 1-10 of every block, as forecasts).
     for ticker, model, first_block, nonpositive in DROPPED:
         row = rows.loc[(ticker, model)]
         assert (int(row["dropped_first_block"]), int(row["dropped_nonpositive"])) == (
@@ -120,7 +174,8 @@ def test_rmse_by_horizon_matches_the_reference(analysis: ModuleType) -> None:
         assert int(row["n"]) == n, (model, h)
         assert row["rmse"] == pytest.approx(rmse, abs=1e-6), (model, h)
         assert row["rmse_rw"] == pytest.approx(rmse_rw, abs=1e-6), (model, h)
-    assert ("LSTMModel", 1) not in rows.index  # only padding zeros there: nothing is left
+    for absent in HORIZONS_ABSENT:  # no row left at that horizon
+        assert absent not in rows.index, absent
 
 
 def _windows(prices: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -152,8 +207,8 @@ def test_part_b_uses_the_recipe_windows(analysis: ModuleType) -> None:
 
 
 def test_the_conclusion_states_the_computed_verdicts(analysis: ModuleType) -> None:
-    [*_, report] = sorted(ROOT.glob("results/refine_*.md")) or [None]
-    assert report is not None, "results/refine_<date>.md est absent"
+    report = _dated("results", ".md")
+    assert report.is_file(), f"{report.relative_to(ROOT)} est absent"
     text = report.read_text()
     for line in VERDICTS:
         assert line in text
