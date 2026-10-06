@@ -74,7 +74,7 @@ def test_part_a_invariance_to_ordering():
     """Test that part_a gives same result regardless of input row order."""
     analysis = load_analysis_module()
     # Create small deterministic dataset
-    dates = pd.date_range('2020-01-01', periods=126, freq='D')  # 2 blocks of 63
+    dates = pd.date_range('2020-01-01', periods=189, freq='D')  # 3 blocks: 126 rows kept > h
     tickers = ['TEST']
     models = ['TESTMODEL']
     
@@ -108,6 +108,45 @@ def test_part_a_invariance_to_ordering():
     # Compare key metrics
     pd.testing.assert_frame_equal(result1[['ticker', 'model', 'n', 'rmse', 'dm', 'p_value']], 
                                   result2[['ticker', 'model', 'n', 'rmse', 'dm', 'p_value']])
+
+
+def _exponential_path(blocks: int) -> pd.DataFrame:
+    """Perfect forecasts of actual_k = exp(0.01 k): e = 0 and, at horizon h, e0 = -0.01 h."""
+    k = np.arange(63 * blocks)
+    actual = np.exp(0.01 * k)
+    return pd.DataFrame({"date": pd.bdate_range("2020-01-01", periods=len(k)), "ticker": "TEST",
+                         "model": "SARIMAXModel", "actual": actual, "predicted": actual})
+
+
+def test_p0_is_the_last_actual_of_the_previous_block_and_h_restarts_each_block():
+    """By hand: P0 = actual of row 63 b - 1, so log(P0 / actual) = -0.01 h at horizon h."""
+    analysis = load_analysis_module()
+    table = analysis.rmse_by_horizon(_exponential_path(3)).set_index(["model", "h"])
+    for h in (1, 5, 21, 63):
+        row = table.loc[("SARIMAXModel", h)]
+        assert int(row["n"]) == 2  # one row per kept block (blocks 1 and 2)
+        assert row["rmse"] == pytest.approx(0.0, abs=1e-12)
+        assert row["rmse_rw"] == pytest.approx(0.01 * h, rel=1e-9)
+    part = analysis.part_a(_exponential_path(3)).iloc[0]
+    assert int(part["n"]) == 126 and int(part["dropped_first_block"]) == 63
+    expected = 0.01 * np.sqrt(np.mean(np.arange(1, 64) ** 2))  # same 63 horizons, twice
+    assert part["rmse_rw"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_dm_refuses_n_equal_to_h_and_falls_back_to_bartlett():
+    """n = h zeroes the HLN factor; a negative rectangular variance takes Bartlett weights."""
+    analysis = load_analysis_module()
+    with pytest.raises(ValueError):
+        analysis.diebold_mariano(np.ones(63), h=63)
+    d = np.tile([1.1, -0.9], 50)  # alternating: rectangular gamma0 + 2 gamma1 < 0 at h = 2
+    n, h = len(d), 2
+    c = d - d.mean()
+    g0, g1 = np.sum(c * c) / n, np.sum(c[1:] * c[:-1]) / n
+    assert g0 + 2 * g1 < 0
+    lrv = g0 + 2 * (1 - 1 / h) * g1
+    hln = np.sqrt((n + 1 - 2 * h + h * (h - 1) / n) / n)
+    stat, _ = analysis.diebold_mariano(d, h=h)
+    assert stat == pytest.approx(d.mean() * hln / np.sqrt(lrv / n), rel=1e-9)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,8 @@ def diebold_mariano(d: np.ndarray, h: int) -> Tuple[float, float]:
         Two-sided p-value
     """
     n = len(d)
-    if n < h:
+    # n = h makes the HLN factor exactly 0 (a DM of 0, p = 1): refused, never reported.
+    if n <= h:
         raise ValueError(f"Sample size {n} must be greater than horizon {h}")
     
     # Compute autocovariances
@@ -35,8 +36,10 @@ def diebold_mariano(d: np.ndarray, h: int) -> Tuple[float, float]:
     for lag in range(h):
         gamma[lag] = np.sum((d[lag:] - np.mean(d)) * (d[:n-lag] - np.mean(d))) / n
     
-    # Long-run variance
+    # Long-run variance: rectangular kernel, Bartlett weights (1 - j/h) when it is not positive
     lr_var = gamma[0] + 2 * np.sum(gamma[1:h])
+    if lr_var <= 0:
+        lr_var = gamma[0] + 2 * np.sum((1 - np.arange(1, h) / h) * gamma[1:h])
     
     # Harvey, Leybourne and Newbold (1997) correction factor
     adjustment = np.sqrt((n + 1 - 2 * h + h * (h - 1) / n) / n)
