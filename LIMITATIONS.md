@@ -51,9 +51,23 @@ The four regime windows (R1 2014–2019, R2 2020–2021, R3 2022–2023, R4 2024
 
 All 10 tickers are AI-infrastructure / semiconductor equities, and two of the features (SOXX, BOTZ) are sector ETFs — near-collinear sector proxies. Findings (e.g. the SOXX SHAP trajectory) describe this sector's regime dynamics and do not generalise to other asset classes without re-estimation.
 
+The 10 tickers were also chosen with hindsight: they are the names that carried the AI-infrastructure cycle, drawn from today's list rather than from a point-in-time universe, and no delisted name is included. That is selection (survivorship) bias — the error and drift levels describe winners, and a real deployment would also have monitored the names that did not make it. No claim is made about a neutral sample.
+
 ## 6. Walk-forward step widened for compute
 
 The walk-forward step is 63 trading days (one quarter), widened from the original 21 to cut iterations 3×. This is a compute compromise, not a methodological optimum: drift onsets can be detected up to one quarter late, and rolling-RMSE granularity is correspondingly coarser.
+
+## 7. `fed_funds` is stamped at the start of the month (tested 2026-12-18, left uncorrected)
+
+FRED `FEDFUNDS` is a monthly average dated the 1st, and the pipeline joins it to prices on `date` with no
+publication lag: on 2 January the models see the January average, which is only known in early
+February. The point-in-time fix is to use the previous month's value. Tested on the cached panel with a
+sklearn gradient-boosting walk-forward (same 252-day window, 63-day step, same features; a proxy, because
+the XGBoost + Optuna / SARIMAX / LSTM stack was not re-run): the 1-month lag changes the Close RMSE by
++0.40% on average (5 of 10 tickers worse, none beyond ±4.3%) and leaves the `fed_funds` PSI alarm
+unchanged (R2 / R3 / R4: 12.28 / 9.32 / 17.93 stamped vs 12.05 / 9.33 / 17.82 lagged, all far above 0.25).
+No effect distinguishable from noise, so the published results are not corrected; the lagged variant
+is the right default for any new work. Script: `analysis/ff_lag_test_2026-12-18.py`.
 
 ## Additional caveats
 
