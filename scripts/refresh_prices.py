@@ -6,10 +6,12 @@ Writes ``cache/prices_<T>.parquet`` and ``cache/refresh_report.json`` (rows, dat
 dropped and why). During a US session Yahoo serves today's bar with the last trade as its Close: a
 bar later than the last closed New York session is dropped and counted (``dropped_session_open``). Run from the project root, isolated: ``.venv/bin/python -I scripts/refresh_prices.py``
 (``-I``: the script's folder is not put on ``sys.path``, so a ``scripts/pandas.py`` cannot shadow pandas).
+``--as-of YYYY-MM-DD`` keeps no bar after that date, to reproduce figures published on an older history.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import sys
@@ -162,7 +164,8 @@ def _refresh_one(ticker: str, cache: Path, fetch: Callable[[str, str], pd.DataFr
 
 
 def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
-            now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> dict[str, Any]:
+            now: Callable[[], datetime] = lambda: datetime.now(UTC),
+            as_of: date | None = None) -> dict[str, Any]:
     """Re-download every watchlist ticker into ``cache`` and write the refresh report.
 
     A ticker whose download raises (a Yahoo rate limit, a network error) is reported and the
@@ -176,6 +179,9 @@ def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
         ``fetch(ticker, start)``; injectable so tests never touch the network.
     now : Callable[[], datetime]
         Clock stamping the report and placing the last closed session.
+    as_of : date, optional
+        Last session to keep, if earlier than the last closed one; later bars count as
+        ``dropped_session_open``, and the report records the date as ``as_of``.
 
     Returns
     -------
@@ -184,9 +190,11 @@ def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
     """
     cache.mkdir(parents=True, exist_ok=True)
     stamp = now()
-    closed = last_closed_session(stamp)
+    closed = min(last_closed_session(stamp), as_of or date.max)
     report: dict[str, Any] = {"generated_at": stamp.isoformat(timespec="seconds"), "start": START,
                               "last_closed_session": str(closed), "tickers": {}}
+    if as_of:
+        report["as_of"] = str(as_of)
     for ticker in TICKERS:
         try:
             result = _refresh_one(ticker, cache, fetch, closed)
@@ -199,13 +207,17 @@ def refresh(cache: Path, fetch: Callable[[str, str], pd.DataFrame] = fetch_yf,
     return report
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Refresh ``./cache``; exit 1 only if no ticker could be refreshed."""
+    parser = argparse.ArgumentParser(description="Refresh the price cache of the drift watchlist.")
+    parser.add_argument("--as-of", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="keep no bar after this date")
+    args = parser.parse_args(argv or [])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    report = refresh(Path("cache"))
+    report = refresh(Path("cache"), as_of=args.as_of)
     failed = [t for t, s in report["tickers"].items() if "error" in s]
     return 1 if len(failed) == len(TICKERS) else 0  # partial gaps are reported, not fatal
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -3,6 +3,7 @@ import pandas as pd
 from scipy import stats
 import statsmodels.api as sm
 from statsmodels.stats.diagnostic import recursive_olsresiduals
+from statsmodels.stats.multitest import multipletests
 from pathlib import Path
 import os
 from typing import Tuple, Optional
@@ -91,6 +92,47 @@ def psi(reference: np.ndarray, current: np.ndarray) -> float:
     return float(psi_value)
 
 
+def psi_pvalue(psi_value: float, n_ref: int, n_post: int) -> float:
+    """
+    p-value of a PSI with 10 bins under no drift (Yurdakul 2018).
+
+    Parameters
+    ----------
+    psi_value : float
+        PSI of the post sample against the reference.
+    n_ref, n_post : int
+        Sizes of the two samples.
+
+    Returns
+    -------
+    float
+        P(chi2(9) > PSI / (1/n_ref + 1/n_post)). Assumes independent draws.
+    """
+    return float(stats.chi2.sf(psi_value / (1 / n_ref + 1 / n_post), 9))
+
+
+def adjust_pvalues(p: pd.Series) -> pd.DataFrame:
+    """
+    Benjamini-Hochberg and Bonferroni adjusted p-values over one family of tests.
+
+    Parameters
+    ----------
+    p : pd.Series
+        Raw p-values. NaN (a ticker that was not tested) is not counted in the family.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns 'bh' and 'bonf' on the index of ``p``, NaN where ``p`` is NaN.
+    """
+    adjusted = pd.DataFrame(np.nan, index=p.index, columns=['bh', 'bonf'])
+    tested = p.notna()
+    if tested.any():
+        for column, method in (('bh', 'fdr_bh'), ('bonf', 'bonferroni')):
+            adjusted.loc[tested, column] = multipletests(p[tested], method=method)[1]
+    return adjusted
+
+
 def cusum_first_exit(e: np.ndarray) -> Optional[int]:
     """
     Compute CUSUM first exit from 5% bounds.
@@ -143,8 +185,10 @@ def part_a(predictions: pd.DataFrame) -> pd.DataFrame:
     -------
     result : pd.DataFrame
         One row per (ticker, model) with metrics:
-        ticker, model, n, rmse, rmse_rw, dm, p_value, cusum_first_exit,
-        dropped_first_block, dropped_nonpositive
+        ticker, model, n, rmse, rmse_rw, dm, p_value, cusum_first_exit (daily errors),
+        cusum_block_first_exit (one mean error per 63-day block; last date of that block),
+        dropped_first_block, dropped_nonpositive, then p_value adjusted for the number of
+        tickers tested with the same model (p_bh, p_bonf).
     """
     # Validate input
     if predictions.duplicated(subset=['date', 'ticker', 'model']).any():
@@ -207,6 +251,7 @@ def part_a(predictions: pd.DataFrame) -> pd.DataFrame:
                 'dm': np.nan,
                 'p_value': np.nan,
                 'cusum_first_exit': None,
+                'cusum_block_first_exit': None,
                 'dropped_first_block': dropped_first_block,
                 'dropped_nonpositive': dropped_nonpositive
             })
@@ -228,7 +273,14 @@ def part_a(predictions: pd.DataFrame) -> pd.DataFrame:
         cusum_date = None
         if cusum_exit is not None and cusum_exit < len(group_valid):
             cusum_date = group_valid.iloc[cusum_exit]['date']
-        
+
+        # Errors chain inside a block, which the CUSUM test does not allow for: on daily errors it
+        # fires with no break at all. So it also runs on one error per block, the block's mean.
+        by_block = group_valid.groupby('block')
+        # From 3 blocks: with 2, the recursive residuals leave no degree of freedom.
+        block_exit = cusum_first_exit(by_block['e'].mean().to_numpy()) if by_block.ngroups > 2 else None
+        block_date = None if block_exit is None else by_block['date'].max().iloc[block_exit]
+
         results.append({
             'ticker': ticker,
             'model': model,
@@ -238,6 +290,7 @@ def part_a(predictions: pd.DataFrame) -> pd.DataFrame:
             'dm': dm_stat,
             'p_value': p_value,
             'cusum_first_exit': cusum_date,
+            'cusum_block_first_exit': block_date,
             'dropped_first_block': dropped_first_block,
             'dropped_nonpositive': dropped_nonpositive
         })
@@ -245,7 +298,35 @@ def part_a(predictions: pd.DataFrame) -> pd.DataFrame:
     result_df = pd.DataFrame(results)
     # Sort for consistent ordering (tickers and models alphabetically)
     result_df = result_df.sort_values(['ticker', 'model']).reset_index(drop=True)
-    return result_df
+    # One family per model, like one per detector in part B: its DM tests across tickers.
+    # The test is two-sided, so the sign of dm still says who wins.
+    adjusted = pd.concat(adjust_pvalues(rows['p_value']) for _, rows in result_df.groupby('model'))
+    return result_df.join(adjusted.add_prefix('p_'))
+
+
+def cusum_report_lines(part_a_result: pd.DataFrame) -> list[str]:
+    """CUSUM lines of the report.
+
+    Parameters
+    ----------
+    part_a_result : pd.DataFrame
+        The ``part_a`` table; only ``model``, ``ticker`` and ``cusum_block_first_exit`` are read.
+
+    Returns
+    -------
+    list[str]
+        The count on one error per block, then what the daily ``cusum_first_exit`` column is worth.
+    """
+    hits = part_a_result[part_a_result['cusum_block_first_exit'].notna()]
+    names = ", ".join(f"{row.model} {row.ticker}" for row in hits.itertuples()) or "aucune"
+    pairs = len(part_a_result)
+    expected = f"{0.05 * pairs:.1f}".replace('.', ',')
+    return [
+        f"Ruptures CUSUM (bornes à 5 %, une erreur par bloc de 63 jours) : {len(hits)}/{pairs} paires ({names}), "
+        f"pour {expected} attendue par hasard avec des erreurs indépendantes.",
+        "La colonne cusum_first_exit teste les erreurs journalières, qui s'enchaînent dans chaque bloc : elle sort "
+        "des bornes même sans rupture et ne vaut pas test.",
+    ]
 
 
 def rmse_by_horizon(predictions: pd.DataFrame) -> pd.DataFrame:
@@ -360,7 +441,9 @@ def part_b(cache_dir: str) -> pd.DataFrame:
     -------
     result : pd.DataFrame
         One row per ticker with drift metrics:
-        ticker, ks_stat, ks_p, psi, psi_crit, vol_ref, vol_post, vol_ratio, n_post
+        ticker, ks_stat, ks_p, psi, psi_p, psi_crit, vol_ref, vol_post, vol_ratio, n_post,
+        then psi_p and ks_p adjusted for the number of tickers tested (psi_p_bh,
+        psi_p_bonf, ks_p_bh, ks_p_bonf).
     """
     cache_path = Path(cache_dir)
     if not cache_path.exists():
@@ -391,6 +474,7 @@ def part_b(cache_dir: str) -> pd.DataFrame:
                 'ks_stat': np.nan,
                 'ks_p': np.nan,
                 'psi': np.nan,
+                'psi_p': np.nan,
                 'psi_crit': np.nan,
                 'vol_ref': np.nan,
                 'vol_post': np.nan,
@@ -412,6 +496,7 @@ def part_b(cache_dir: str) -> pd.DataFrame:
                 'ks_stat': np.nan,
                 'ks_p': np.nan,
                 'psi': np.nan,
+                'psi_p': np.nan,
                 'psi_crit': np.nan,
                 'vol_ref': np.nan,
                 'vol_post': np.nan,
@@ -440,6 +525,7 @@ def part_b(cache_dir: str) -> pd.DataFrame:
             'ks_stat': float(ks_stat),
             'ks_p': float(ks_p),
             'psi': float(psi_value),
+            'psi_p': psi_pvalue(psi_value, len(reference), n_post),
             'psi_crit': float(psi_crit),
             'vol_ref': vol_ref,
             'vol_post': vol_post,
@@ -450,6 +536,10 @@ def part_b(cache_dir: str) -> pd.DataFrame:
     result_df = pd.DataFrame(results)
     # Sort for consistent ordering (alphabetically by ticker)
     result_df = result_df.sort_values('ticker').reset_index(drop=True)
+    # One family per detector: the PSI tests of all tickers, and separately their KS tests.
+    for detector in ('psi', 'ks'):
+        adjusted = adjust_pvalues(result_df[f'{detector}_p'])
+        result_df = result_df.join(adjusted.add_prefix(f'{detector}_p_'))
     return result_df
 
 
@@ -490,7 +580,8 @@ if __name__ == "__main__":
         report_lines.append("")
     
     # Part A results table
-    part_a_display = part_a_result[['ticker', 'model', 'n', 'rmse', 'rmse_rw', 'dm', 'p_value', 'cusum_first_exit']].copy()
+    part_a_display = part_a_result[['ticker', 'model', 'n', 'rmse', 'rmse_rw', 'dm', 'p_value', 'p_bh', 'p_bonf',
+                                    'cusum_first_exit']].copy()
     part_a_display['cusum_first_exit'] = part_a_display['cusum_first_exit'].apply(
         lambda x: x.strftime("%Y-%m-%d") if isinstance(x, pd.Timestamp) else ("---" if pd.isna(x) else str(x))
     )
@@ -504,7 +595,8 @@ if __name__ == "__main__":
     report_lines.append("")
     
     # Part B results table
-    part_b_display = part_b_result.copy()
+    part_b_display = part_b_result.drop(
+        columns=['psi_p', 'psi_p_bh', 'psi_p_bonf', 'ks_p_bh', 'ks_p_bonf'])
     # Format numeric columns for readability
     for col in ['ks_stat', 'ks_p', 'psi', 'psi_crit', 'vol_ref', 'vol_post', 'vol_ratio']:
         if col in part_b_display.columns:
@@ -514,7 +606,12 @@ if __name__ == "__main__":
     report_lines.append("Resume partie B :")
     report_lines.append(part_b_display.to_markdown(index=False))
     report_lines.append("")
-    
+
+    test_columns = ['ticker', 'psi_p', 'psi_p_bh', 'psi_p_bonf', 'ks_p', 'ks_p_bh', 'ks_p_bonf']
+    report_lines.append("Tests multiples (une famille par détecteur, un test par ticker) :")
+    report_lines.append(part_b_result[test_columns].to_markdown(index=False, floatfmt=".6f"))
+    report_lines.append("")
+
     # Conclusion
     # Battent la marche aléatoire ancrée (DM < 0, p < 0,05)
     better = part_a_result[(part_a_result['dm'] < 0) & (part_a_result['p_value'] < 0.05)]
@@ -536,19 +633,28 @@ if __name__ == "__main__":
     beyond = part_b_result[part_b_result['psi'] > part_b_result['psi_crit']]['ticker'].tolist()
     beyond_str = ", ".join(sorted(beyond)) if beyond else "aucun"
     
-    # Ruptures CUSUM (bornes à 5 %)
-    cusum_breaks = part_a_result['cusum_first_exit'].notna().sum()
-    total_pairs = len(part_a_result)
-    cusum_str = f"{cusum_breaks}/{total_pairs} paires"
-    
     report_lines.append("Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = " + better_sarimax + " ; XGBoostModel = " + better_xgb + " ; LSTMModel = " + better_lstm)
     report_lines.append("Font pire qu'elle (DM > 0, p < 0,05) : SARIMAXModel = " + worse_sarimax + " ; XGBoostModel = " + worse_xgb + " ; LSTMModel = " + worse_lstm)
+    for method, column in (('Benjamini-Hochberg', 'p_bh'), ('Bonferroni', 'p_bonf')):
+        for verdict, side in (("Battent la marche aléatoire ancrée", part_a_result['dm'] < 0),
+                              ("Font pire qu'elle", part_a_result['dm'] > 0)):
+            hits = part_a_result[side & (part_a_result[column] < 0.05)]
+            names = " ; ".join(f"{model} = " + (", ".join(sorted(hits.loc[hits['model'] == model, 'ticker'])) or "aucun")
+                               for model in ('SARIMAXModel', 'XGBoostModel', 'LSTMModel'))
+            report_lines.append(f"{verdict} après {method} (p < 0,05, famille de 10 par modèle) : {names}")
     report_lines.append("Dérivent (PSI > 0,25) : " + drifting_str)
     report_lines.append("PSI au-delà du bruit à 5 % (Yurdakul 2018) : " + beyond_str)
-    report_lines.append("Ruptures CUSUM (bornes à 5 %) : " + cusum_str)
+    for detector in ('psi', 'ks'):
+        raw, bh, bonf = (
+            ", ".join(part_b_result.loc[part_b_result[f'{detector}_p{suffix}'] < 0.05, 'ticker'])
+            or "aucun" for suffix in ('', '_bh', '_bonf'))
+        report_lines.append(f"{detector.upper()} à p < 0,05 : brut = {raw} ; "
+                            f"Benjamini-Hochberg = {bh} ; Bonferroni = {bonf}")
+    report_lines.extend(cusum_report_lines(part_a_result))
     report_lines.append("")
     report_lines.append("Note : Les exogènes étaient réalisées (prévision conditionnelle). Aucune affirmation de rentabilité n'est faite : une précision de prévision n'est pas une performance de trading (Hua et al. 2026).")
-    
+    report_lines.append("Les p-values de la partie B supposent des rendements indépendants ; la volatilité étant groupée, elles sont optimistes, même corrigées (LIMITATIONS.md §8).")
+
     # Write report
     results_dir = "results"
     os.makedirs(results_dir, exist_ok=True)

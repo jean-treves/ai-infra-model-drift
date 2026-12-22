@@ -69,7 +69,55 @@ unchanged (R2 / R3 / R4: 12.28 / 9.32 / 17.93 stamped vs 12.05 / 9.33 / 17.82 la
 No effect distinguishable from noise, so the published results are not corrected; the lagged variant
 is the right default for any new work. Script: `analysis/ff_lag_test_2026-12-18.py`.
 
+## 8. Ten tests at a time: post-sample drift and the random walk benchmark (2026-12-21)
+
+**Multiple testing, corrected.** Ten tests at 5% give at least one false alarm 40% of the time when there is
+nothing to find and the tests are independent. Each detector's p-values are therefore adjusted as one family of
+ten (Benjamini & Hochberg 1995; Bonferroni): on PSI only WDC is left (adjusted p = 0.006), on KS no name. At a
+10% false discovery rate AMAT, CIEN and LRCX would be back (BH 0.054–0.059). PSI and KS are treated as two
+families; WDC would also pass a Bonferroni over all 20 tests (20 × 0.00065 = 0.013).
+
+The Diebold–Mariano tests of the benchmark table are adjusted the same way, one family of ten per model. Under
+BH, SARIMAX beats the random walk on 6 names instead of 7 (WDC drops), XGBoost on 2 instead of 3, and the LSTM
+is significantly worse on 8 instead of 9. Under Bonferroni the LSTM count falls to 2: most of its p-values sit
+between 0.005 and 0.05.
+
+**Dependence, not corrected: even the raw p-values are optimistic.** The χ² null of PSI (Yurdakul 2018) and
+the KS null assume independent draws. Daily returns have clustered volatility, so 252 and 121 days carry less
+information than that many independent draws. Share of rejections when there is no drift at all (10,000
+stationary series of 252 + 121 returns, nominal level 5%):
+
+| Returns | PSI rejects | KS rejects | PSI reaches WDC's 0.355 |
+|---|---|---|---|
+| independent normal | 6.4% | 4.9% | 0.26% |
+| GARCH(1,1), α = 0.05, β = 0.90 | 13.4% | 7.4% | 1.3% |
+| GARCH(1,1), α = 0.10, β = 0.85 | 23.0% | 11.5% | 4.8% |
+
+On the GARCH figures even WDC would not survive a ten-test correction (10 × 1.3% = 13%). The two GARCH
+settings are illustrative, not fitted name by name, and no block bootstrap or volatility-filtered version of
+the tests was run. Script: `analysis/size_check_2026-12-21.py`.
+
+**Cross-sectional dependence.** The ten names are one sector and move together. BH controls the false
+discovery rate under independence or positive dependence (Benjamini & Yekutieli 2001), plausible here but not
+verified; Bonferroni holds under any dependence, but only for p-values that are themselves correct.
+
+## 9. CUSUM on forecast errors: the daily version was not a test (corrected 2026-12-22)
+
+The CUSUM of Brown, Durbin & Evans (1975) assumes independent errors. The out-of-sample check ran it on daily
+log errors, which are chained inside each 63-day block (one anchor per block), and reported all 30 ticker ×
+model pairs outside their 5% bounds. With no break at all, chained errors cross those bounds in every
+simulated draw, so 30/30 was to be expected either way: **the claim that the mean forecast error is not
+constant is withdrawn.**
+
+The same test now runs on one error per block, its mean: 1 of 30 pairs leaves the bounds, against 1.5 expected
+by chance with independent errors. Two limits. It has little power: with 33 blocks, a shift of one standard
+deviation halfway is caught 24% of the time (false alarm rate 5.3%), and VRT has only 25 blocks. And the block
+errors of XGBoost and LSTM are still correlated from one block to the next, so for those two models the false
+alarm rate is above 5%: that would add exits, not remove them. Script: `analysis/size_check_2026-12-21.py`. The
+daily count (30/30) was removed from the report and, on 2026-12-22, from the contract. The part A table still
+lists the daily exit dates (`cusum_first_exit`, one of them pinned by the contract): they are not a test.
+
 ## Additional caveats
 
 - RMSE is reported in **price units pooled across tickers**, so high-priced names dominate the level; compare across regimes within a model, not across models' absolute skill on individual names.
-- LSTM RMSE (64.8 → 294.7 across regimes) is uncompetitive here — likely under-tuned for this data size rather than evidence against deep models in general. Note the LSTM is the only model whose hyperparameters are *not* searched: SARIMAX has a fixed order and XGBoost gets 100 Optuna trials per window, so the comparison flatters the tuned models.
+- LSTM RMSE (22.1 → 96.3 across regimes) is uncompetitive here — likely under-tuned for this data size rather than evidence against deep models in general. Note the LSTM is the only model whose hyperparameters are *not* searched: SARIMAX has a fixed order and XGBoost gets 100 Optuna trials per window, so the comparison flatters the tuned models.

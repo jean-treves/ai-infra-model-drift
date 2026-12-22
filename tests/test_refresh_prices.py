@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -61,10 +61,10 @@ def test_exit_code_fails_only_when_no_ticker_was_refreshed(monkeypatch) -> None:
 
     ok = {"rows": 1}
     err = {"error": "aucune donnée"}
-    monkeypatch.setattr(refresh_prices, "refresh", lambda cache: {"tickers": {t: err for t in TICKERS}})
+    monkeypatch.setattr(refresh_prices, "refresh", lambda cache, as_of=None: {"tickers": {t: err for t in TICKERS}})
     assert refresh_prices.main() == 1
     monkeypatch.setattr(refresh_prices, "refresh",
-                        lambda cache: {"tickers": {t: (err if t == "VRT" else ok) for t in TICKERS}})
+                        lambda cache, as_of=None: {"tickers": {t: (err if t == "VRT" else ok) for t in TICKERS}})
     assert refresh_prices.main() == 0
 
 
@@ -195,3 +195,13 @@ def test_a_session_dropped_is_no_truncation_of_a_history_that_had_it(tmp_path: P
     assert "error" not in report["tickers"]["NVDA"]
     df = pd.read_parquet(tmp_path / "prices_NVDA.parquet")
     assert df["date"].max() == pd.Timestamp("2026-09-02")
+
+
+def test_as_of_keeps_bars_up_to_that_date_and_stamps_the_real_time(tmp_path: Path) -> None:
+    """Published figures are reproduced from the history as of their own last session, over a newer cache too."""
+    refresh(tmp_path, fetch=lambda t, s: _history(), now=NOW)
+    report = refresh(tmp_path, fetch=lambda t, s: _history(), now=NOW, as_of=date(2026, 9, 2))
+    assert pd.read_parquet(tmp_path / "prices_NVDA.parquet")["date"].max() == pd.Timestamp("2026-09-02")
+    assert report["last_closed_session"] == report["as_of"] == "2026-09-02"
+    assert report["generated_at"].startswith("2026-09-28")
+    assert report["tickers"]["NVDA"]["dropped_session_open"] == 1

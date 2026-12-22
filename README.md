@@ -8,7 +8,7 @@
 
 ## Three findings
 
-**1 · Every model degrades ~4× from the calm baseline to the AI boom.** SARIMAX stays the most robust (RMSE 10.0 → 40.2) and beats a fully-tuned XGBoost everywhere except the rate-hike regime. A 100-trial-per-window hyperparameter search does not rescue the tree model, and the LSTM, even after the 2026-10-06 fix below, is never competitive: it loses to a naive random walk on 9 of 10 tickers ([out-of-sample check](#out-of-sample-check-random-walk-benchmark-and-post-sample-drift)).
+**1 · Every model degrades ~4× from the calm baseline to the AI boom.** SARIMAX stays the most robust (RMSE 10.0 → 40.2) and beats a fully-tuned XGBoost everywhere except the rate-hike regime. A 100-trial-per-window hyperparameter search does not rescue the tree model, and the LSTM, even after the 2026-10-06 fix below, is never competitive: it does worse than a naive random walk on all 10 tickers, significantly on 8 once the ten tests are corrected ([out-of-sample check](#out-of-sample-check-random-walk-benchmark-and-post-sample-drift)).
 
 **2 · Sector beta dominates every regime, but it does not simply grow.** Mean |SHAP| of the SOXX index peaks under **COVID/ZIRP (22.5)**, collapses during the rate hikes (6.5), and only partly recovers in the AI boom (18.2). The tidy story — beta rising monotonically into an AI-driven market — is not what the data says.
 
@@ -37,8 +37,8 @@ Verified like-for-like: running the *same* code over both panels leaves R2, R3 a
 | **Features** | FRED macro (fed funds, 10Y, yield curve, BAA spread) · market (VIX, DXY, SOXX, BOTZ) · FinBERT sentiment on SEC EDGAR 8-K · EPS surprise |
 | **Drift detection** | PSI · Kolmogorov–Smirnov · Page-Hinkley on residuals · rolling RMSE (90d) |
 | **Explainability** | SHAP, per ticker × regime |
-| **Forecast evaluation** | Anchored random walk benchmark · Diebold–Mariano with the Harvey–Leybourne–Newbold correction · Brown–Durbin–Evans CUSUM |
-| **Post-sample drift** | KS and PSI on daily log returns after the sample, PSI tested against its χ² null (Yurdakul 2018) |
+| **Forecast evaluation** | Anchored random walk benchmark · Diebold–Mariano with the Harvey–Leybourne–Newbold correction, p-values corrected for the ten names (Benjamini–Hochberg, Bonferroni) · Brown–Durbin–Evans CUSUM on one error per block |
+| **Post-sample drift** | KS and PSI on daily log returns after the sample, PSI tested against its χ² null (Yurdakul 2018), both corrected for the ten names (Benjamini–Hochberg, Bonferroni) |
 
 **Reproducible by construction.** `CFG.seed = 42` seeds Optuna's sampler, XGBoost, torch and the LSTM's warm start; the walk-forward grid is anchored on calendar dates rather than row positions, so it cannot shift when a ticker's history changes length. Two identical passes reproduce every prediction bit-for-bit (verified: max |Δ| = 0 across all three models).
 
@@ -74,37 +74,43 @@ Page-Hinkley alarms on standardised residuals, an independent sequential detecto
 
 **Do the forecasts beat doing nothing, and has the market moved since the sample ended?** Two questions, answered on the 2026-10-06 predictions without refitting any model ([report](results/refine_2026-10-06.md), [script](analysis/refine_2026-10-06.py)).
 
-**Benchmark.** Each 63-day block is forecast from an anchor, so the fair naive forecast is a random walk anchored there: the last actual price of the previous block, carried flat. Errors are in logs, e = log(predicted / actual), from 2017-10-03 to 2026-04-13 (2,079 rows per pair, 1,575 for VRT; each series' first block has no anchor and is dropped). Equal accuracy is tested with Diebold & Mariano (1995) on the squared-error differential, with the small-sample correction of Harvey, Leybourne & Newbold (1997), h = 63, Student t with n − 1 degrees of freedom, and Bartlett weights (Newey & West 1987) when the rectangular long-run variance is not positive.
+**Benchmark.** Each 63-day block is forecast from an anchor, so the fair naive forecast is a random walk anchored there: the last actual price of the previous block, carried flat. Errors are in logs, e = log(predicted / actual), from 2017-10-03 to 2026-04-13 (2,079 rows per pair, 1,575 for VRT; each series' first block has no anchor and is dropped). Equal accuracy is tested with Diebold & Mariano (1995) on the squared-error differential, with the small-sample correction of Harvey, Leybourne & Newbold (1997), h = 63, Student t with n − 1 degrees of freedom, and Bartlett weights (Newey & West 1987) when the rectangular long-run variance is not positive. Ten names per model make ten tests, so each model's p-values are corrected as one family; the table shows the count before → after Benjamini–Hochberg, and the names that remain.
 
 | Model | Beats the random walk (DM < 0, p < 0.05) | Worse than it (DM > 0, p < 0.05) | log-RMSE at h = 1 / 5 / 21 / 63 days |
 |---|---|---|---|
-| SARIMAX | **7 / 10** (AMAT, ASML, LRCX, MU, NVDA, TSM, WDC) | 0 | **0.018 / 0.037 / 0.085 / 0.188** |
-| XGBoost | 3 / 10 (AMAT, ASML, LRCX) | 0 | 0.041 / 0.066 / 0.122 / 0.231 |
-| LSTM | 0 / 10 | **9 / 10** (all but MU) | 0.215 / 0.230 / 0.245 / 0.349 |
+| SARIMAX | 7 → **6 / 10** (AMAT, ASML, LRCX, MU, NVDA, TSM) | 0 → 0 | **0.018 / 0.037 / 0.085 / 0.188** |
+| XGBoost | 3 → 2 / 10 (AMAT, LRCX) | 0 → 0 | 0.041 / 0.066 / 0.122 / 0.231 |
+| LSTM | 0 → 0 / 10 | 9 → **8 / 10** (all but CIEN, MU) | 0.215 / 0.230 / 0.245 / 0.349 |
 | *Anchored random walk* | | | *0.033 / 0.062 / 0.131 / 0.256* |
+
+Under Bonferroni, which is stricter, SARIMAX keeps the same six names, XGBoost only LRCX, and the LSTM is significantly worse on two only (ASML, NVDA).
 
 Read with one caveat first: **the exogenous inputs were realised**, not forecast. SARIMAX and XGBoost condition on the actual path of SOXX, VIX and rates over the block (`predict(test[features])`), so part of their edge is knowing the sector's move in advance; these are conditional forecasts, not ex-ante ones, and forecast accuracy is not trading performance (Hua et al. 2026). Within that frame: XGBoost is worse than the random walk at one day (0.041 vs 0.033) and only catches up at longer horizons, and the LSTM's one-day error is 6.6× the random walk's: it has not learned that tomorrow's price is close to today's, which is what predicting the deviation from the last price would build in.
 
-**Stability of the errors.** A CUSUM test on each pair's log errors (Brown, Durbin & Evans 1975, 5% bounds) leaves its bounds for all 30 ticker × model pairs, first between 2018 and 2022: the mean forecast error is not constant over the sample, consistent with the regime breaks above.
+**Stability of the errors.** The Brown, Durbin & Evans (1975) CUSUM runs at 5% on one error per 63-day block, its mean: 1 of the 30 ticker × model pairs leaves its bounds (LSTM on EQIX), fewer than chance alone would give (1.5 with independent errors). That is no evidence of a change in the mean forecast error, and no proof that it is constant: with 33 blocks the test catches a shift of one standard deviation at mid-sample about one time in four ([script](analysis/size_check_2026-12-21.py)). An earlier version ran it on daily errors and reported all 30 pairs outside their bounds. That result is withdrawn: errors inside a block are chained, and chained errors cross the bounds in every simulated draw with no break at all.
 
-**Post-sample drift.** Prices refreshed to the last closed session (2026-10-05; a bar of a session still open is dropped) give 121 daily log returns after the sample, compared with the last 252 returns of the training window. PSI uses ten bins at the reference deciles (Siddiqi 2006), and its 5% null threshold, 0.207 here, follows from n·m/(n+m)·PSI ~ χ²(9) (Yurdakul 2018).
+**Post-sample drift.** Prices refreshed to the last closed session (2026-10-05; a bar of a session still open is dropped) give 121 daily log returns after the sample, compared with the last 252 returns of the training window. PSI uses ten bins at the reference deciles (Siddiqi 2006). Under no drift n·m/(n+m)·PSI ~ χ²(9) (Yurdakul 2018), which gives each name a p-value and a 5% threshold of 0.207 here. Ten names are ten tests per detector, so each detector's p-values are also adjusted as one family: Benjamini–Hochberg (BH, false discovery rate) and Bonferroni (family-wise error).
 
-| Ticker | PSI | KS p-value | Annualised vol, after / before |
-|---|---|---|---|
-| WDC | **0.355** | **0.046** | 83% / 61% (×1.36) |
-| AMAT | **0.260** | 0.122 | 69% / 46% (×1.49) |
-| CIEN | 0.248 | **0.012** | 74% / 62% (×1.20) |
-| LRCX | 0.235 | 0.110 | 71% / 49% (×1.45) |
-| MU | 0.201 | 0.214 | 91% / 59% (×1.54) |
-| ASML | 0.184 | 0.129 | 50% / 39% (×1.28) |
-| NVDA | 0.155 | 0.258 | 39% / 35% (×1.11) |
-| VRT | 0.114 | 0.293 | 68% / 57% (×1.19) |
-| EQIX | 0.078 | 0.411 | 24% / 26% (×0.92) |
-| TSM | 0.042 | 0.811 | 42% / 35% (×1.20) |
+| Ticker | PSI | PSI p | PSI p, BH | PSI p, Bonf. | KS p | KS p, BH | KS p, Bonf. | Annualised vol, after / before |
+|---|---|---|---|---|---|---|---|---|
+| WDC | **0.355** | **0.0006** | **0.006** | **0.006** | **0.046** | 0.231 | 0.463 | 83% / 61% (×1.36) |
+| AMAT | **0.260** | **0.011** | 0.054 | 0.114 | 0.122 | 0.258 | 1.000 | 69% / 46% (×1.49) |
+| CIEN | 0.248 | **0.016** | 0.054 | 0.162 | **0.012** | 0.117 | 0.117 | 74% / 62% (×1.20) |
+| LRCX | 0.235 | **0.024** | 0.059 | 0.236 | 0.110 | 0.258 | 1.000 | 71% / 49% (×1.45) |
+| MU | 0.201 | 0.059 | 0.118 | 0.589 | 0.214 | 0.356 | 1.000 | 91% / 59% (×1.54) |
+| ASML | 0.184 | 0.090 | 0.149 | 0.896 | 0.129 | 0.258 | 1.000 | 50% / 39% (×1.28) |
+| NVDA | 0.155 | 0.179 | 0.256 | 1.000 | 0.258 | 0.366 | 1.000 | 39% / 35% (×1.11) |
+| VRT | 0.114 | 0.406 | 0.507 | 1.000 | 0.293 | 0.366 | 1.000 | 68% / 57% (×1.19) |
+| EQIX | 0.078 | 0.701 | 0.779 | 1.000 | 0.411 | 0.456 | 1.000 | 24% / 26% (×0.92) |
+| TSM | 0.042 | 0.943 | 0.943 | 1.000 | 0.811 | 0.811 | 1.000 | 42% / 35% (×1.20) |
 
-Two names drift past the usual 0.25 PSI cut (WDC, AMAT); four pass the 5% noise threshold (add CIEN and LRCX, with MU just under at 0.201). The common thread is volatility: memory and equipment names trade 36–54% more volatile than in the year before, while EQIX, the data-centre REIT, is the only name calmer than before.
+Bold: PSI above 0.25, or p < 0.05. Read one test at a time, four names pass 5% on PSI (WDC, AMAT, CIEN, LRCX, with MU just under at 0.201) and two on KS (CIEN, WDC). **Corrected for ten tests, only WDC is left on PSI (adjusted p = 0.006) and no name on KS.** AMAT, CIEN and LRCX are borderline rather than cleared (BH 0.054–0.059). The usual 0.25 PSI cut (WDC, AMAT) is a rule of thumb, not a test.
 
-**How this section was produced.** The analysis script was written by an LLM agent in a sandbox, under a read-only contract (`tests/contract/`, 13 known-answer tests): Diebold–Mariano, PSI and CUSUM on synthetic inputs, every number of the benchmark table pinned to independently computed references (tied to the predictions' sha256), refusals of malformed input, and a report whose five conclusion lines must match its own tables. The agent's work was accepted only once the contract passed, then reviewed for evidence integrity before the merge; two defects the review found (a weakened sample-size guard in Diebold–Mariano and a missing Bartlett fallback) were fixed afterwards and are covered by tests.
+**These p-values are still optimistic.** Both nulls assume independent returns, and volatility clusters. Simulated with no drift at all (GARCH(1,1), [script](analysis/size_check_2026-12-21.py)), PSI rejects 13–23% of the time at a nominal 5%, and reaches WDC's 0.355 in 1.3–4.8% of draws, too often to survive a ten-test correction. Read the table as a ranking of which names moved most, not as proof that any of them has durably drifted ([LIMITATIONS.md](LIMITATIONS.md) §8).
+
+The common thread is volatility, a description rather than a test: memory and equipment names trade 36–54% more volatile than in the year before, while EQIX, the data-centre REIT, is the only name calmer than before.
+
+**How this section was produced.** The analysis script was written by an LLM agent in a sandbox, under a read-only contract (`tests/contract/`, 13 known-answer tests): Diebold–Mariano, PSI and CUSUM on synthetic inputs, every number of the benchmark table pinned to independently computed references (tied to the predictions' sha256), refusals of malformed input, and a report whose five conclusion lines must match its own tables. The agent's work was accepted only once the contract passed, then reviewed for evidence integrity before the merge; two defects the review found (a weakened sample-size guard in Diebold–Mariano and a missing Bartlett fallback) were fixed afterwards and are covered by tests. The multiple-testing correction and the block CUSUM were added on 2026-12-21 and 22 and are covered by `tests/test_refine_2026-10-06.py`. On 2026-12-22 one contract line was amended by hand: the daily CUSUM count (30/30) gave way to the block count, recomputed from the Brown–Durbin–Evans recursion without the script.
 
 ## Run it
 
@@ -114,10 +120,10 @@ python drift_pipeline.py    # full pipeline: fetch → models → drift → figu
 python make_figures.py      # presentation figures
 ```
 
-For the out-of-sample check, refresh the prices, run the analysis, then its contract:
+For the out-of-sample check, refresh the prices as of the published date (drop `--as-of` for today's), run the analysis, then its contract. The refresh overwrites `cache/prices_*.parquet`, which `drift_pipeline.py` reads as is.
 
 ```bash
-python -I scripts/refresh_prices.py
+python -I scripts/refresh_prices.py --as-of 2026-10-05
 python -I analysis/refine_2026-10-06.py
 REFINE_DATE=2026-10-06 python -I -m pytest -q --noconftest -c tests/contract/pytest.ini tests/contract
 ```
@@ -128,14 +134,17 @@ Outputs land in `output/` (gitignored); curated copies are committed under `resu
 
 ## Limitations
 
-See **[LIMITATIONS.md](LIMITATIONS.md)** — six documented, ordered by impact. The two that most constrain interpretation:
+See **[LIMITATIONS.md](LIMITATIONS.md)** — nine documented. The three that most constrain interpretation:
 
 - **Regime dates are hand-set**, not estimated. A Bayesian hierarchical changepoint extension, estimating break dates with posterior uncertainty, is the planned successor.
 - **`sentiment_score` and `surprise_eps` results are fill-scheme artifacts**, not findings: quarterly events 0-filled to a daily panel.
+- **Post-sample p-values assume independent returns.** They are too small when volatility clusters, so even the one name left after correction is not established.
 
 ## References
 
 - Akiba, T., Sano, S., Yanase, T., Ohta, T., & Koyama, M. (2019). Optuna: A next-generation hyperparameter optimization framework. *KDD 2019*, 2623–2631.
+- Benjamini, Y., & Hochberg, Y. (1995). Controlling the false discovery rate: A practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society, Series B*, 57(1), 289–300.
+- Benjamini, Y., & Yekutieli, D. (2001). The control of the false discovery rate in multiple testing under dependency. *The Annals of Statistics*, 29(4), 1165–1188.
 - Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015). *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
 - Brown, R. L., Durbin, J., & Evans, J. M. (1975). Techniques for testing the constancy of regression relationships over time. *Journal of the Royal Statistical Society: Series B*, 37(2), 149–192.
 - Chen, T., & Guestrin, C. (2016). XGBoost: A scalable tree boosting system. *KDD 2016*, 785–794.

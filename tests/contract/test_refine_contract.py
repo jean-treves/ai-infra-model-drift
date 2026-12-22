@@ -74,7 +74,9 @@ HORIZONS_ABSENT = []
 VERDICTS = (
     "Battent la marche aléatoire ancrée (DM < 0, p < 0,05) : SARIMAXModel = AMAT, ASML, LRCX, MU, NVDA, TSM, WDC ; XGBoostModel = AMAT, ASML, LRCX ; LSTMModel = aucun",
     "Font pire qu'elle (DM > 0, p < 0,05) : SARIMAXModel = aucun ; XGBoostModel = aucun ; LSTMModel = AMAT, ASML, CIEN, EQIX, LRCX, NVDA, TSM, VRT, WDC",
-    "Ruptures CUSUM (bornes à 5 %) : 30/30 paires",
+    # Amended 2026-12-22, approved by JT: the count on daily errors (30/30) was not a test (LIMITATIONS.md §9).
+    # 1/30 was recomputed from the Brown-Durbin-Evans recursion, without the script under test.
+    "Ruptures CUSUM (bornes à 5 %, une erreur par bloc de 63 jours) : 1/30 paires (LSTMModel EQIX)",
 )
 # --- end of generated constants ---
 LAST_FORECAST, FIRST_POST = "2026-04-13", "2026-04-14"

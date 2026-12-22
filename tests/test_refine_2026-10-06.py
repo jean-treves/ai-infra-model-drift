@@ -149,6 +149,100 @@ def test_dm_refuses_n_equal_to_h_and_falls_back_to_bartlett():
     assert stat == pytest.approx(d.mean() * hln / np.sqrt(lrv / n), rel=1e-9)
 
 
+def test_pvalues_and_corrections_match_hand_values():
+    """chi2(9) table: 16.919 is the 5 % point, 21.666 the 1 % point; BH and Bonferroni by hand."""
+    analysis = load_analysis_module()
+    scale = 1 / 252 + 1 / 121  # PSI = chi2 quantile x (1/n + 1/m)
+    assert analysis.psi_pvalue(16.918978 * scale, 252, 121) == pytest.approx(0.05, rel=1e-6)
+    assert analysis.psi_pvalue(21.665994 * scale, 252, 121) == pytest.approx(0.01, rel=1e-6)
+
+    # Five tests and one untested ticker (NaN), which does not count in the family.
+    # Sorted p x 5/rank = .005, .02, .065, .05125, .6; BH takes the running minimum from the
+    # largest, so .065 becomes .05125. Bonferroni is p x 5, capped at 1.
+    adjusted = analysis.adjust_pvalues(pd.Series([0.041, 0.001, np.nan, 0.6, 0.039, 0.008]))
+    np.testing.assert_allclose(adjusted["bh"], [0.05125, 0.005, np.nan, 0.6, 0.05125, 0.02])
+    np.testing.assert_allclose(adjusted["bonf"], [0.205, 0.005, np.nan, 1.0, 0.195, 0.04])
+
+
+def test_part_b_corrects_each_detector_over_the_tested_tickers(tmp_path):
+    """Two tickers are tested, a third is too short: each detector's family has 2 tests."""
+    analysis = load_analysis_module()
+    rng = np.random.default_rng(0)
+    for ticker, n_post, scale in (("AAA", 121, 3.0), ("BBB", 121, 1.0), ("CCC", 5, 1.0)):
+        dates = pd.bdate_range(end="2026-04-13", periods=253).append(
+            pd.bdate_range("2026-04-14", periods=n_post))
+        returns = 0.02 * rng.standard_normal(len(dates))
+        returns[253:] *= scale
+        frame = pd.DataFrame({"date": dates, "Close": 100 * np.exp(np.cumsum(returns))})
+        frame.to_parquet(tmp_path / f"prices_{ticker}.parquet")
+
+    table = analysis.part_b(tmp_path).set_index("ticker")
+    tested = table.loc[["AAA", "BBB"]]
+    for _, row in tested.iterrows():
+        assert row["psi_p"] == pytest.approx(analysis.psi_pvalue(row["psi"], 252, 121))
+        assert (row["psi_p"] < 0.05) == (row["psi"] > row["psi_crit"])
+    for detector in ("psi", "ks"):
+        np.testing.assert_allclose(tested[f"{detector}_p_bonf"],
+                                   np.minimum(1, 2 * tested[f"{detector}_p"]))
+    assert table.loc["CCC", ["psi_p", "psi_p_bh", "psi_p_bonf", "ks_p_bh", "ks_p_bonf"]].isna().all()
+
+
+def test_part_a_corrects_each_model_over_its_own_tickers():
+    """Three tickers for one model, two for the other: the families have 3 and 2 tests, not 5."""
+    analysis = load_analysis_module()
+    rng = np.random.default_rng(0)
+    frames = []
+    for model, tickers in (("SARIMAXModel", ("AAA", "BBB", "CCC")), ("LSTMModel", ("AAA", "BBB"))):
+        for ticker in tickers:
+            actual = np.exp(np.cumsum(0.01 * rng.standard_normal(63 * 4)))
+            noise = np.exp(0.05 * rng.standard_normal(len(actual)))
+            frames.append(pd.DataFrame({"date": pd.bdate_range("2020-01-01", periods=len(actual)),
+                                        "ticker": ticker, "model": model, "actual": actual,
+                                        "predicted": actual * noise}))
+
+    table = analysis.part_a(pd.concat(frames, ignore_index=True))
+
+    size = table["model"].map({"SARIMAXModel": 3, "LSTMModel": 2})
+    np.testing.assert_allclose(table["p_bonf"], np.minimum(1, size * table["p_value"]))
+    assert (table["p_bh"] >= table["p_value"]).all()
+    assert (table["p_bh"] <= table["p_bonf"] * (1 + 1e-12)).all()
+
+
+def _anchored_walk(seed: int, blocks: int = 40, bias: float = 0.0) -> pd.DataFrame:
+    """A driftless price forecast by the last price of the previous block; from the middle block on,
+    the forecast is biased by ``bias`` in logs."""
+    actual = 100 * np.exp(np.cumsum(0.02 * np.random.default_rng(seed).standard_normal(63 * blocks)))
+    anchor = np.r_[np.full(63, actual[0]), np.repeat(actual[62::63][:-1], 63)]
+    shift = bias * (np.arange(len(actual)) >= 63 * (blocks // 2))
+    return pd.DataFrame({"date": pd.bdate_range("2014-01-01", periods=len(actual)), "ticker": "TEST",
+                         "model": "SARIMAXModel", "actual": actual, "predicted": anchor * np.exp(shift)})
+
+
+def test_cusum_on_block_errors_ignores_chained_errors_and_catches_a_real_break():
+    """With no break, daily errors chain inside a block and the daily CUSUM fires anyway."""
+    analysis = load_analysis_module()
+    calm = pd.concat([_anchored_walk(seed).assign(ticker=f"T{seed}") for seed in range(10)])
+    table = analysis.part_a(calm)
+    assert table["cusum_first_exit"].notna().sum() == 10
+    assert table["cusum_block_first_exit"].notna().sum() <= 2  # 0.5 expected at 5 %
+
+    broken = _anchored_walk(0, bias=0.5)
+    exit_date = analysis.part_a(broken).loc[0, "cusum_block_first_exit"]
+    assert exit_date >= broken["date"].iloc[63 * 20]
+
+
+def test_report_cusum_line_counts_block_exits():
+    """The daily column is not a test, so its count never makes the report."""
+    analysis = load_analysis_module()
+    table = pd.DataFrame({"model": ["A", "A", "B"], "ticker": ["X", "Y", "X"],
+                          "cusum_first_exit": [pd.Timestamp("2018-01-02")] * 3,
+                          "cusum_block_first_exit": [None, pd.Timestamp("2020-10-02"), None]})
+    count, note = analysis.cusum_report_lines(table)
+    assert count.startswith("Ruptures CUSUM (bornes à 5 %, une erreur par bloc de 63 jours) : 1/3 paires (A Y)")
+    assert "3/3" not in count + note
+    assert "ne vaut pas test" in note
+
+
 if __name__ == "__main__":
     # Run tests manually if executed directly
     # Set environment variable for date
